@@ -5665,6 +5665,14 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 
 ## 📰 舆情情报
 """
+        quality = context.get("us_quote_quality")
+        if isinstance(quality, dict) and quality.get("status") != "realtime":
+            prompt += (
+                "\nUS quote freshness is insufficient. Treat daily bars as historical observations. "
+                "Leave all executable price levels and order instructions empty.\n"
+                if english else
+                "\n美股报价实时性不足。日线数据仅作为历史观察依据。所有可执行买入价、止损价、止盈价和下单指令留空。\n"
+            )
         if news_context and english:
             prompt += f"""
 Below are the news search results for **{stock_name}({code})** from the last {news_window_days} days. Focus on extracting:

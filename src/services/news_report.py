@@ -2,12 +2,14 @@
 
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from html import escape
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+
+from src.services.news_quality import WINDOWS, classify_source, evidence_id, publication_window, same_event
 
 
 # A match describes what the headline mentions. It never asserts an event occurred.
@@ -60,8 +62,9 @@ def _publication_date(value):
             return None
 
 
-def build_news_report(responses, *, search_available, title_key):
+def build_news_report(responses, *, search_available, title_key, as_of=None):
     """Keep report-eligible articles, preferring dated copies across dimensions."""
+    as_of = as_of or datetime.now(timezone.utc)
     candidates = []
     for dimension, response in responses:
         if not response or not response.success:
@@ -73,7 +76,19 @@ def build_news_report(responses, *, search_available, title_key):
             key, domain = parsed_url
             date_value = getattr(item, "published_date_raw", None) or item.published_date
             published = _publication_date(date_value)
+            window = publication_window(date_value, item.title, as_of, context=item.snippet or "")
+            provenance = classify_source(domain, item.url, item.title)
             article = {
+                "evidence_id": evidence_id(key),
+                "window": window,
+                "provenance": provenance,
+                "eligible_for_latest_news": (
+                    window in WINDOWS[:3]
+                    and provenance["type"] in {"regulatory_filing", "established_media"}
+                    and provenance["claim_type"] != "unverified_allegation"
+                    and item.relevance_category == "direct_company_news"
+                ),
+                "related_sources": [],
                 "source_record": {
                     "title": item.title,
                     "source": item.source or domain,
@@ -109,20 +124,31 @@ def build_news_report(responses, *, search_available, title_key):
             candidates.append((key, title_key(item.title), published, article))
 
     by_url = set()
-    by_title = {}
+    exact_editions = {}
     articles = []
-    for url_key, headline, published, article in sorted(candidates, key=lambda row: row[2] is None):
-        editions = by_title.setdefault(headline, set())
+    for url_key, headline, published, article in sorted(candidates, key=lambda row: (
+        not row[3]["eligible_for_latest_news"], row[2] is None,
+        row[3]["provenance"]["credibility"] not in {"high", "medium"},
+    )):
         if url_key in by_url:
             continue
         by_url.add(url_key)
-        if editions and (published is None or published in editions):
+        exact_key = (headline, published)
+        match = exact_editions.get(exact_key)
+        if match is None and published is not None:
+            match = next((entry for entry in articles if same_event(entry, article)), None)
+        if match is not None:
+            match["related_sources"].append(article)
+            exact_editions[exact_key] = match
             continue
-        editions.add(published)
+        exact_editions[exact_key] = article
         articles.append(article)
+    articles.sort(key=lambda row: WINDOWS.index(row["window"]))
     return {
         "status": "available" if articles else ("empty" if search_available else "search_unavailable"),
         "verification_status": "not_independently_verified",
+        "as_of": as_of.isoformat(),
+        "latest_news_event_count": sum(row["eligible_for_latest_news"] for row in articles),
         "articles": articles,
     }
 
@@ -151,16 +177,68 @@ def append_news_report(markdown, results, language):
             lines.append(label("以下原始字段来自搜索服务，尚待独立核验。影响为规则推断。",
                                "Original fields are search-provider records pending independent verification. Impact is rule-based.",
                                "원본 필드는 검색 서비스에서 제공되었으며 독립적인 확인이 필요합니다. 영향은 규칙 기반 추론입니다."))
+            lines.append(f"{label('纳入最新新闻评分的事件', 'Eligible recent events', '최근 평가 대상 사건')} · "
+                         f"{evidence.get('latest_news_event_count', 0)}")
+        quality = evidence.get("market_data_quality")
+        if quality:
+            quote_status = {
+                "realtime": label("实时", "Realtime", "실시간"),
+                "delayed": label("延迟", "Delayed", "지연"),
+                "fallback": label("回退行情", "Fallback", "대체 시세"),
+                "unverified": label("实时性未核实", "Freshness unverified", "실시간 여부 미확인"),
+                "unavailable": label("行情缺失", "Quote unavailable", "시세 없음"),
+            }.get(quality["status"], quality["status"])
+            lines.append(f"- {label('行情质量', 'Quote quality', '시세 품질')} · {quote_status}")
+            if quality.get("trade_levels_status") == "withheld":
+                lines.append(f"- {label('已停用具体交易点位', 'Trade levels withheld', '거래 가격 수준 비공개')}")
+            next_check = quality.get("next_check_time") or label("日历未能确认", "Calendar unverified", "거래일 미확인")
+            lines.append(f"- {label('下次检查（纽约时间）', 'Next check (New York)', '다음 확인 (뉴욕 시간)')} · {_plain(next_check)}")
+        claims = evidence.get("analysis_claims") or []
+        if claims:
+            lines.append(f"\n**{label('AI 综合判断与引用', 'AI analysis and citations', 'AI 분석 및 인용')}**")
+            for claim in claims:
+                status = (label("引用已匹配 · AI 推断待核实", "Citation matched · AI inference unverified", "인용 일치 · AI 추론 미확인")
+                          if claim["status"] == "cited_ai_inference"
+                          else label("未核实", "Unverified", "미확인"))
+                lines.append(f"- {status} · {_plain(claim['text'])}")
         unknown = label("无法确认", "Unknown", "확인 불가")
+        current_window = None
         for article in evidence["articles"]:
             record = article["source_record"]
+            window = article.get("window", "unknown")
+            if window != current_window:
+                bucket = {
+                    "24h": label("最近 24 小时", "Last 24 hours", "최근 24시간"),
+                    "72h": label("72 小时窗", "72-hour window", "72시간 범위"),
+                    "7d": label("7 天窗", "Seven-day window", "7일 범위"),
+                    "historical": label("历史背景", "Historical background", "과거 배경"),
+                    "unknown": label("发布时间未知", "Unknown publication date", "게시 시간 미확인"),
+                }[window]
+                lines.extend(("", f"### {bucket}"))
+                current_window = window
             url = quote(record["url"], safe=":/?#[]@!$&'*+,;=%")
-            lines.extend(("", f"### {_plain(record['title'])}"))
+            lines.extend(("", f"#### {_plain(record['title'])} · {_plain(article.get('evidence_id', ''))}"))
             lines.append(f"- {label('媒体来源', 'Source', '출처')} · {_plain(record['source'])}")
+            provenance = article.get("provenance") or {}
+            if provenance:
+                lines.append(f"- {label('来源类型 / 可信度 / 主张类别', 'Source type / credibility / claim type', '출처 유형 / 신뢰도 / 주장 유형')} · "
+                             + " / ".join(_plain(provenance[key]) for key in ("type", "credibility", "claim_type")))
             lines.append(f"- {label('发布时间', 'Publication time', '게시 시간')} · {_plain(record['published_at'] or unknown)}")
             lines.append(f"- [{label('原文', 'Original article', '원문')}]({url})")
             if language == "zh":
-                lines.append(f"- 中文标题概述 · {_plain(article['headline_summary_zh'] or '暂无可提取的中文概述')}")
+                translation = article.get("ai_summary")
+                if translation:
+                    lines.append(f"- AI 中文标题（待核验） · {_plain(translation['title_zh'])}")
+                    lines.append(f"- AI 中文摘要（待核验） · {_plain(translation['summary_zh'])}")
+                else:
+                    lines.append(f"- 中文标题概述 · {_plain(article['headline_summary_zh'] or '暂无可核对的中文概述')}")
+            for mirror in article.get("related_sources") or []:
+                other = mirror["source_record"]
+                if other["source_domain"].removeprefix("www.") == record["source_domain"].removeprefix("www."):
+                    continue
+                mirror_url = quote(other["url"], safe=":/?#[]@!$&'*+,;=%")
+                lines.append(f"- {label('交叉核验线索', 'Cross-check lead', '교차 확인 링크')} · "
+                             f"[{_plain(other['source'])}]({mirror_url}) · {mirror['evidence_id']}")
             if record["snippet"]:
                 lines.append(f"- {label('搜索摘录', 'Search excerpt', '검색 발췌')} · {_plain(record['snippet'])}")
             relevance = article["relevance"]

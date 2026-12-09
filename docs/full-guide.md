@@ -406,7 +406,13 @@ daily_stock_analysis/
 
 美股个股详细 Markdown 报告的「新闻证据」来自本次分析的搜索结果。报告保留原标题、来源（Tavily 使用 URL 域名）、原文链接、可用的发布时间和标的相关性。缺失时间显示「无法确认」，搜索失败或无可用结果显示「未获取到有效新闻」。能识别的标题主题有中文概述，规则推断按原文中的匹配词给出条件式潜在影响。其他条目照常展示原始字段。历史资讯及社交情绪可继续作为 AI 分析上下文。
 
-本地保存 Markdown 时，同目录写出 `report_YYYYMMDD.news.json`；单股单独保存的文件名同样沿用其 Markdown 文件名主干。GitHub Actions 现有 `analysis-reports-*` 产物包含该文件。JSON 的每只股票有 `status`、`verification_status` 和 `articles`。每条记录的 `source_record` 是搜索服务字段，`relevance` 是搜索链路给出的相关性，`headline_summary_zh` 和 `potential_impact` 是程序规则产物，`ai_summary`、`ai_inference` 均为 `null`。时间无法确认时 `published_at` 为 `null`。所有条目均需独立核验。
+本地保存 Markdown 时，同目录写出 `report_YYYYMMDD.news.json`；单股单独保存的文件名同样沿用其 Markdown 文件名主干。GitHub Actions 现有 `analysis-reports-*` 产物包含该文件。JSON 的每只股票有 `status`、`verification_status` 和 `articles`。每条记录的 `source_record` 是搜索服务字段，`relevance` 是搜索链路给出的相关性，`headline_summary_zh` 和 `potential_impact` 是程序规则产物。时间无法确认时 `published_at` 为 `null`。所有条目均需独立核验。
+
+V1.1.1 起，美股新闻按运行时点分为最近 24 小时、24–72 小时、72 小时–7 天、历史背景和日期未知。可信度反映来源类型。SEC 披露与媒体报道的主张分别标注，IR 候选需要确认发行人身份，社交、预测市场和未经证实的指控只供核查。只有近期、标的直接相关且通过来源门槛的事件进入新闻评分输入。之前年度的评级保留为背景。相似标题合并事件，`related_sources` 保留其他链接。聚类和来源评级均保留待独立核验状态。
+
+`NEWS-` ID 对应原文 URL。AI 中文标题和摘要使用现有模型与提供的原文标题、摘录，必须通过原文引句和新增数字校验，`ai_summary` 仅在校验通过时填充。缺失引用、原文锚点不匹配或数字无法追溯的综合判断标为「未核实」。引用匹配仅建立追溯关系，机器翻译及模型推断仍待人工核对。
+
+报价质量区分实时、延迟、回退、未核实及缺失。缺少有效实时报价时，回退值不进入实时行情和技术指标计算，执行点位暂停展示。有效点位检查止损、入场和止盈顺序、最低盈亏比以及明确引用的均线。检查时间使用纽约时间及 XNYS 日历，休市后安排到下个已确认的交易日，日历不可用时显示未能确认。
 
 `search_stock_news` 对每条候选新闻会计算「可解释相关度」并落地为 3 类标签：
 

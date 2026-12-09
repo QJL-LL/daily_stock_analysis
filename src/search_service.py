@@ -4654,6 +4654,7 @@ class SearchService:
 
         is_foreign = self._is_foreign_stock(stock_code)
         is_index_etf = self.is_index_or_etf(stock_code, stock_name)
+        is_us = self._is_us_stock(stock_code)
 
         if is_foreign:
             # Issue #2026: Foreign-ticker English alias resolution from the
@@ -4667,7 +4668,10 @@ class SearchService:
             search_dimensions = [
                 {
                     'name': 'latest_news',
-                    'query': f"{effective_name} {stock_code} latest news events",
+                    'query': (
+                        f'{effective_name} {stock_code} latest news (site:reuters.com OR site:sec.gov)'
+                        if is_us else f"{effective_name} {stock_code} latest news events"
+                    ),
                     'desc': 'latest news',
                     'tavily_topic': 'news',
                     'strict_freshness': True,
@@ -4710,6 +4714,14 @@ class SearchService:
                     'strict_freshness': False,
                 },
             ]
+            if is_us:
+                search_dimensions.insert(2, {
+                    'name': 'announcements',
+                    'query': f'{effective_name} {stock_code} "investor relations" press release SEC EDGAR filing',
+                    'desc': 'issuer and regulatory disclosures',
+                    'tavily_topic': None,
+                    'strict_freshness': True,
+                })
         else:
             search_dimensions = [
                 {
@@ -4768,7 +4780,7 @@ class SearchService:
                 },
             ]
         
-        search_days = self._effective_news_window_days()
+        search_days = max(7, self._effective_news_window_days()) if is_us else self._effective_news_window_days()
         target_per_dimension = 3
         provider_max_results = self._provider_request_size(target_per_dimension)
 
@@ -4834,6 +4846,7 @@ class SearchService:
                     response,
                     search_days=search_days,
                     max_results=provider_max_results,
+                    keep_unknown=is_us,
                     deduplicate=False,
                     log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
                 )
@@ -4864,10 +4877,11 @@ class SearchService:
                 filtered_response,
                 log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
             )
-            filtered_response = self._deduplicate_news_response(
-                filtered_response,
-                max_results=provider_max_results,
-            )
+            if not is_us:
+                filtered_response = self._deduplicate_news_response(
+                    filtered_response,
+                    max_results=provider_max_results,
+                )
             filtered_response = self._limit_search_response(
                 filtered_response,
                 max_results=target_per_dimension,

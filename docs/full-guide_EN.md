@@ -150,7 +150,13 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 
 Detailed US-stock Markdown reports include a News Evidence section with provider-supplied headlines, sources, links, publication dates when available, and stock relevance. Tavily sources are identified by their URL domains. Missing dates are unknown, and empty or failed searches show that no usable news was retrieved. Recognized headline topics receive a rule-based Chinese summary and a conditional impact tied to a headline term. Each record remains pending independent verification.
 
-The corresponding local file uses the Markdown filename stem and the suffix `.news.json`. The existing GitHub Actions `analysis-reports-*` artifact includes the file. Each stock has a status, verification status and article list. An article separates the search provider's `source_record` from `relevance`, `headline_summary_zh` and `potential_impact`. Missing publication dates and AI summary and inference fields are represented by `null`.
+The corresponding local file uses the Markdown filename stem and the suffix `.news.json`. The existing GitHub Actions `analysis-reports-*` artifact includes the file. Each stock has a status, verification status and article list. An article separates the search provider's `source_record` from `relevance`, `headline_summary_zh` and `potential_impact`. Missing publication dates are represented by `null`.
+
+V1.1.1 groups US evidence into 24-hour, 72-hour, seven-day, historical and unknown-date windows. It distinguishes SEC filings, established media, possible issuer IR sites, social posts and prediction markets. Only eligible recent company-specific events enter the news-scoring context. Similar headlines can be grouped with additional links in `related_sources`. Source screening and grouping retain the pending independent verification status.
+
+Reports use stable `NEWS-` identifiers. Chinese headlines and summaries use the configured model and pass source-quotation and number checks before filling `ai_summary`. Material AI claims with missing or unmatched citations or untraceable numbers are labeled unverified. A matched citation makes a claim traceable. Translation accuracy and the model's interpretation still require review.
+
+US quote quality distinguishes realtime, delayed, fallback, unverified and unavailable data. Only eligible realtime quotes can feed intraday technical calculations or executable trade levels. Level checks cover stop/entry/target ordering, reward-to-risk and explicit moving-average references. The next check uses New York time and the XNYS holiday calendar. When the calendar cannot establish a session, the time remains unknown.
 > UI language resolution is: explicit localStorage value (`zh` or `en`) -> browser language (`navigator.languages` / `navigator.language`) -> default `zh`.
 
 #### Other Configuration

@@ -3370,9 +3370,23 @@ class SearchService:
         has_sector_signal = cls._contains_any_news_term(full_text, cls._SECTOR_NEWS_TERMS)
         has_macro_signal = cls._contains_any_news_term(full_text, cls._MACRO_NEWS_TERMS)
 
-        if direct_signal >= 38:
+        primary_us_subject = True
+        if stock_code and cls._is_us_stock(stock_code):
+            # A ticker in the excerpt, URL or secondary headline clause is background.
+            subject = re.sub(r"^(?:why\s+|how\s+|shares of\s+|stock of\s+|update\s+\d+\s*[-:]\s*)+", "", title.strip(), flags=re.I)
+            terms = (
+                *cls._stock_code_identity_terms(stock_code),
+                *cls._company_identity_terms(stock_name),
+                *(term for alias in english_aliases for term in cls._company_identity_terms(alias)),
+            )
+            primary_us_subject = any(re.match(rf"^\$?{re.escape(term)}(?:\b|(?=[\u4e00-\u9fff]))", subject, re.I)
+                                     for term in terms)
+            if re.search(r"^(?:\$?[\w.-]+)(?:['’]s)?\s+(?:supplier|customer|rival|partner|competitor|peers?)\b",
+                         subject, re.I):
+                primary_us_subject = False
+        if direct_signal >= 38 and primary_us_subject:
             category = cls._DIRECT_NEWS_CATEGORY
-        elif has_macro_signal and not direct_signal:
+        elif has_macro_signal and (not direct_signal or not primary_us_subject):
             category = cls._MACRO_NEWS_CATEGORY
             score = max(0, score - 12)
             add_reason("未命中目标公司身份，归为宏观/市场新闻")

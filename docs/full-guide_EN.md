@@ -157,6 +157,13 @@ V1.1.1 groups US evidence into 24-hour, 72-hour, seven-day, historical and unkno
 Reports use stable `NEWS-` identifiers. Chinese headlines and summaries use the configured model and pass source-quotation and number checks before filling `ai_summary`. Material AI claims with missing or unmatched citations or untraceable numbers are labeled unverified. A matched citation makes a claim traceable. Translation accuracy and the model's interpretation still require review.
 
 US quote quality distinguishes realtime, delayed, fallback, unverified and unavailable data. Only eligible realtime quotes can feed intraday technical calculations or executable trade levels. Level checks cover stop/entry/target ordering, reward-to-risk and explicit moving-average references. The next check uses New York time and the XNYS holiday calendar. When the calendar cannot establish a session, the time remains unknown.
+
+### US raw market data and independent indicators (V1.2)
+
+- Yahoo quote snapshots require a matching provider price and timestamp for the premarket, regular or postmarket session. Declared provider delay and observed quote age are distinct fields. Yahoo or Stooq daily closing prices remain reference prices.
+- Reports save same-stem `.ohlcv.csv` and `.market.json` files. Collection requests about two years of daily OHLCV and five days of 5-, 15- and 60-minute bars. Intraday timestamps use UTC, with phases assigned using New York time and the XNYS calendar. Partial or phase-crossing bars are excluded. Daily coverage is reconciled against a full year of exchange sessions, and each day includes ATR14 and its gap from the preceding contiguous close.
+- Calculations use provider OHLC with `auto_adjust=False`, and preserve the adjusted close separately. Missing sessions restart indicator windows. The JSON includes formulas and explicit missing values. Relative volume compares the latest complete session to the preceding 20. VWAP is a typical-price estimate on contiguous complete 5-minute regular-session bars. Support and resistance are strict lower and upper levels around the declared reference.
+- Unusable quotes, levels or news evidence place the report in watch-only mode. The numeric score of 50 preserves the existing serialization contract in this state. US equity prices use USD. Financial statement amounts retain their disclosed currency.
 > UI language resolution is: explicit localStorage value (`zh` or `en`) -> browser language (`navigator.languages` / `navigator.language`) -> default `zh`.
 
 #### Other Configuration

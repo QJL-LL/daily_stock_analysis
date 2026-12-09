@@ -103,6 +103,7 @@ class RealtimeSource(Enum):
     TENCENT = "tencent"             # 腾讯直连
     SINA = "sina"                   # 新浪直连
     STOOQ = "stooq"                 # Stooq 美股兜底
+    YFINANCE = "yahoo_finance"      # Timestamped Yahoo Finance snapshot
     LONGBRIDGE = "longbridge"       # 长桥（美股/港股兜底）
     FUTU = "futu"                   # 富途 OpenD（港股）
     FALLBACK = "fallback"           # 降级兜底
@@ -164,6 +165,9 @@ class UnifiedRealtimeQuote:
     low_52w: Optional[float] = None         # 52周最低
     
     quote_type: Optional[str] = None       # Provider instrument type (EQUITY/ETF), never inferred from name
+    quote_provider: Optional[str] = None
+    quote_session: Optional[str] = None
+    delay_minutes: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典（过滤 None 值）"""
@@ -176,6 +180,7 @@ class UnifiedRealtimeQuote:
         optional_fields = [
             'fetched_at', 'provider_timestamp', 'quote_date', 'is_stale', 'stale_seconds',
             'fallback_from', 'market', 'currency', 'quote_type', 'data_quality', 'missing_fields',
+            'quote_provider', 'quote_session', 'delay_minutes',
             'price', 'change_pct', 'change_amount', 'volume', 'amount',
             'volume_ratio', 'turnover_rate', 'amplitude',
             'open_price', 'high', 'low', 'pre_close',

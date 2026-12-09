@@ -2236,6 +2236,7 @@ class AnalysisResult:
     market_structure_context: Optional[Dict[str, Any]] = None
 
     news_evidence: Optional[Dict[str, Any]] = None
+    us_market_data: Optional[Dict[str, Any]] = None  # Raw bars are saved in report sidecars.
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
@@ -5666,6 +5667,9 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 ## 📰 舆情情报
 """
         quality = context.get("us_quote_quality")
+        if isinstance(context.get("us_quant"), dict):
+            prompt += "\nUS equity price unit: USD. Deterministic daily indicators (null is missing):\n"
+            prompt += json.dumps(context["us_quant"], ensure_ascii=False) + "\n"
         if isinstance(quality, dict) and quality.get("status") != "realtime":
             prompt += (
                 "\nUS quote freshness is insufficient. Treat daily bars as historical observations. "

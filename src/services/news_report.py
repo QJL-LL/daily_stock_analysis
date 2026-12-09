@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from src.services.news_quality import WINDOWS, classify_source, evidence_id, publication_window, same_event
+from src.services.us_market_data import market_report_lines
 
 
 # A match describes what the headline mentions. It never asserts an event occurred.
@@ -194,6 +195,9 @@ def append_news_report(markdown, results, language):
             next_check = quality.get("next_check_time") or label("日历未能确认", "Calendar unverified", "거래일 미확인")
             lines.append(f"- {label('下次检查（纽约时间）', 'Next check (New York)', '다음 확인 (뉴욕 시간)')} · {_plain(next_check)}")
         claims = evidence.get("analysis_claims") or []
+        count = evidence.get("unverified_claim_count", 0)
+        if count:
+            lines.append(f"- {label('未核实且已省略的 AI 判断', 'Unverified AI claims omitted', '미확인 AI 주장 생략')} · {count}")
         if claims:
             lines.append(f"\n**{label('AI 综合判断与引用', 'AI analysis and citations', 'AI 분석 및 인용')}**")
             for claim in claims:
@@ -254,6 +258,7 @@ def append_news_report(markdown, results, language):
                 impact_text = label("原始字段不足以判断影响。", "Insufficient source detail to assess impact.",
                                     "영향을 판단하기에 원본 정보가 부족합니다.")
             lines.append(f"- {label('潜在影响及依据', 'Potential impact and basis', '잠재 영향과 근거')} · {_plain(impact_text)}")
+        lines.extend(market_report_lines(getattr(result, "us_market_data", None), language))
         sections.append("\n".join(lines))
     return "\n\n".join([markdown.rstrip(), *sections]) if sections else markdown
 

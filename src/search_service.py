@@ -246,6 +246,8 @@ class SearchResult:
     relevance_reasons: Optional[List[str]] = None
     retrieved_at: Optional[str] = None  # 首次实际检索完成时间（UTC）；缓存读取不刷新
     
+    published_date_raw: Optional[str] = None
+
     def to_text(self) -> str:
         """转换为文本格式"""
         date_str = f" ({self.published_date})" if self.published_date else ""
@@ -478,18 +480,25 @@ class TavilySearchProvider(BaseSearchProvider):
             )
             
             # 记录原始响应到日志
-            logger.info(f"[Tavily] Search completed, query='{query}', {len(response.get('results', []))} results")
-            logger.debug(f"[Tavily] Raw response: {response}")
-            
-            # 解析结果
+            logger.info(f"[Tavily] Search completed, query='{query}', {len(response.get('results') or [])} results")
             results = []
-            for item in response.get('results', []):
+            for item in response.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                title = item.get("title")
+                url = item.get("url")
+                content = item.get("content")
+                published = item.get("published_date") or item.get("publishedDate")
+                if not isinstance(title, str) or not isinstance(url, str):
+                    continue
+                published = published if isinstance(published, str) else None
                 results.append(SearchResult(
-                    title=item.get('title', ''),
-                    snippet=item.get('content', '')[:500],  # 截取前500字
-                    url=item.get('url', ''),
-                    source=self._extract_domain(item.get('url', '')),
-                    published_date=item.get('published_date') or item.get('publishedDate'),
+                    title=title,
+                    snippet=content[:500] if isinstance(content, str) else "",
+                    url=url,
+                    source=self._extract_domain(url),
+                    published_date=published,
+                    published_date_raw=published,
                 ))
             
             return SearchResponse(
@@ -3386,6 +3395,7 @@ class SearchService:
             relevance_category=category,
             relevance_reasons=reasons,
             retrieved_at=item.retrieved_at,
+            published_date_raw=item.published_date_raw,
         )
 
     _LOG_REASON_EXACT = {
@@ -3924,6 +3934,7 @@ class SearchService:
                             relevance_category=item.relevance_category,
                             relevance_reasons=item.relevance_reasons,
                             retrieved_at=item.retrieved_at,
+                            published_date_raw=item.published_date_raw,
                         )
                     )
                     continue
@@ -3947,6 +3958,7 @@ class SearchService:
                     relevance_category=item.relevance_category,
                     relevance_reasons=item.relevance_reasons,
                     retrieved_at=item.retrieved_at,
+                    published_date_raw=item.published_date_raw,
                 )
             )
         filtered_response = SearchResponse(
@@ -4008,6 +4020,7 @@ class SearchService:
                     relevance_category=item.relevance_category,
                     relevance_reasons=item.relevance_reasons,
                     retrieved_at=item.retrieved_at,
+                    published_date_raw=item.published_date_raw,
                 )
             )
         normalized_response = SearchResponse(

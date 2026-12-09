@@ -147,6 +147,10 @@ Go to your forked repo → `Settings` → `Secrets and variables` → `Actions` 
 > `REPORT_LANGUAGE` affects report text, report-page fixed copy, and Agent Chat replies that do not explicitly select a language. Web UI chrome language (navigation, login, settings, shell labels, shared controls) is intentionally independent and stored in browser `localStorage` as `dsa.uiLanguage`.
 
 > Market snapshot source names currently have Chinese and English mappings; Korean reports use the English source name, and unknown sources retain their original names.
+
+Detailed US-stock Markdown reports include a News Evidence section with provider-supplied headlines, sources, links, publication dates when available, and stock relevance. Tavily sources are identified by their URL domains. Missing dates are unknown, and empty or failed searches show that no usable news was retrieved. Recognized headline topics receive a rule-based Chinese summary and a conditional impact tied to a headline term. Each record remains pending independent verification.
+
+The corresponding local file uses the Markdown filename stem and the suffix `.news.json`. The existing GitHub Actions `analysis-reports-*` artifact includes the file. Each stock has a status, verification status and article list. An article separates the search provider's `source_record` from `relevance`, `headline_summary_zh` and `potential_impact`. Missing publication dates and AI summary and inference fields are represented by `null`.
 > UI language resolution is: explicit localStorage value (`zh` or `en`) -> browser language (`navigator.languages` / `navigator.language`) -> default `zh`.
 
 #### Other Configuration

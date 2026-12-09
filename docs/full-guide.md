@@ -404,6 +404,10 @@ daily_stock_analysis/
 
 ### 新闻检索可解释排序（Issue #1356）
 
+美股个股详细 Markdown 报告的「新闻证据」来自本次分析的搜索结果。报告保留原标题、来源（Tavily 使用 URL 域名）、原文链接、可用的发布时间和标的相关性。缺失时间显示「无法确认」，搜索失败或无可用结果显示「未获取到有效新闻」。能识别的标题主题有中文概述，规则推断按原文中的匹配词给出条件式潜在影响。其他条目照常展示原始字段。历史资讯及社交情绪可继续作为 AI 分析上下文。
+
+本地保存 Markdown 时，同目录写出 `report_YYYYMMDD.news.json`；单股单独保存的文件名同样沿用其 Markdown 文件名主干。GitHub Actions 现有 `analysis-reports-*` 产物包含该文件。JSON 的每只股票有 `status`、`verification_status` 和 `articles`。每条记录的 `source_record` 是搜索服务字段，`relevance` 是搜索链路给出的相关性，`headline_summary_zh` 和 `potential_impact` 是程序规则产物，`ai_summary`、`ai_inference` 均为 `null`。时间无法确认时 `published_at` 为 `null`。所有条目均需独立核验。
+
 `search_stock_news` 对每条候选新闻会计算「可解释相关度」并落地为 3 类标签：
 
 - `direct_company_news`：命中目标代码、公司名（含官方/交易所来源加权）；

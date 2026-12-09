@@ -72,6 +72,7 @@ from src.agent.news_evidence import (
 from src.agent.stock_scope import sanitize_portfolio_context_for_llm
 from src.services.stock_code_utils import resolve_daily_stock_identity
 from src.services.empty_news import news_evidence_present
+from src.services.news_report import build_news_report, save_news_sidecar
 from src.formatters import strip_hidden_markdown_metadata
 from src.phase_decision_guardrail import apply_phase_decision_guardrails
 from src.services.daily_market_context import (
@@ -976,6 +977,7 @@ class StockAnalysisPipeline:
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
+            intel_results = {}
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
@@ -1218,6 +1220,8 @@ class StockAnalysisPipeline:
                 realtime_data = enhanced_context.get('realtime', {})
                 result.current_price = realtime_data.get('price')
                 result.change_pct = realtime_data.get('change_pct')
+                if market == "us":
+                    self._attach_news_report(result, (intel_results or {}).items(), news_result_count is not None)
 
             # Step 7.6: chip_structure fallback (Issue #589) and unavailable collapse
             if result:
@@ -2327,6 +2331,12 @@ class StockAnalysisPipeline:
                     analysis_target=analysis_target,
                 )
             ]
+            if result is not None and market == "us":
+                self._attach_news_report(
+                    result,
+                    ((captured.dimension, captured.response) for captured in matching_news_responses),
+                    result.news_result_count is not None,
+                )
             reused_items = 0
             if matching_news_responses:
                 try:
@@ -4846,6 +4856,8 @@ class StockAnalysisPipeline:
                         date_str = datetime.now().strftime('%Y%m%d')
                         filename = f"report_{date_str}_{stock_code}.md"
                         filepath = save_report(report_content, filename=filename)
+                        if filepath:
+                            self._save_news_sidecar(filepath, [result])
                         logger.info(f"[{stock_code}] Single-stock report saved locally: {filepath}")
                     except Exception as exc:
                         logger.warning(f"[{stock_code}] Failed to save single-stock report: {exc}")
@@ -4937,6 +4949,23 @@ class StockAnalysisPipeline:
                 )
                 logger.error(f"[{stock_code}] Single-stock push error: {e}")
 
+    @staticmethod
+    def _attach_news_report(result: AnalysisResult, responses, search_available: bool) -> None:
+        result.news_evidence = build_news_report(
+            responses, search_available=search_available, title_key=SearchService._dedup_title_key,
+        )
+        # Do not publish model-written article facts or legacy risk/catalyst lists.
+        result.news_summary = ""
+        if isinstance(getattr(result, "dashboard", None), dict):
+            result.dashboard = {**result.dashboard, "intelligence": {}}
+
+    @staticmethod
+    def _save_news_sidecar(filepath: str, results: List[AnalysisResult]) -> None:
+        try:
+            save_news_sidecar(filepath, results)
+        except OSError as exc:
+            logger.error("Failed to save news evidence JSON: %s", exc)
+
     def _save_local_report(
         self,
         results: List[AnalysisResult],
@@ -4958,6 +4987,7 @@ class StockAnalysisPipeline:
             if filepath:
                 filepath = str(filepath)
                 self._last_local_report_path = filepath
+                self._save_news_sidecar(filepath, results)
                 logger.info(f"Decision dashboard daily report saved: {filepath}")
                 return filepath
             self._last_local_report_error = "notifier returned empty report path"
@@ -4970,6 +5000,7 @@ class StockAnalysisPipeline:
         fallback_path = self._fallback_save_report_to_file(report)
         if fallback_path:
             self._last_local_report_path = fallback_path
+            self._save_news_sidecar(fallback_path, results)
             self._last_local_report_error = None
             logger.warning("Fallback local report save succeeded: %s", fallback_path)
             return fallback_path

@@ -69,6 +69,7 @@ from src.utils.data_processing import (
     signal_attribution_weight_items,
     normalize_model_used,
 )
+from src.services.news_report import append_news_report
 from src.services.report_renderer import (
     build_checklist_markdown_lines,
     clean_position_value,
@@ -1654,7 +1655,7 @@ class NotificationService(
                 },
             )
             if out:
-                return out
+                return append_news_report(out, results, report_language)
 
         if report_date is None:
             report_date = datetime.now().strftime('%Y-%m-%d')
@@ -1975,7 +1976,7 @@ class NotificationService(
         if models:
             report_lines.append(f"*{labels['analysis_model_label']}：{', '.join(models)}*")
 
-        return "\n".join(report_lines)
+        return append_news_report("\n".join(report_lines), results, report_language)
 
     def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
         """
@@ -2477,7 +2478,7 @@ class NotificationService(
                 lines.append(f"*{labels['analysis_model_label']}: {model_used}*")
         lines.append(f"*{labels['not_investment_advice']}*")
 
-        return "\n".join(lines)
+        return append_news_report("\n".join(lines), [result], report_language)
 
     # Display name mapping for realtime data sources
     _SOURCE_DISPLAY_NAMES = {

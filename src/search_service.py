@@ -246,6 +246,8 @@ class SearchResult:
     relevance_reasons: Optional[List[str]] = None
     retrieved_at: Optional[str] = None  # 首次实际检索完成时间（UTC）；缓存读取不刷新
     
+    published_date_raw: Optional[str] = None
+
     def to_text(self) -> str:
         """转换为文本格式"""
         date_str = f" ({self.published_date})" if self.published_date else ""
@@ -478,18 +480,25 @@ class TavilySearchProvider(BaseSearchProvider):
             )
             
             # 记录原始响应到日志
-            logger.info(f"[Tavily] Search completed, query='{query}', {len(response.get('results', []))} results")
-            logger.debug(f"[Tavily] Raw response: {response}")
-            
-            # 解析结果
+            logger.info(f"[Tavily] Search completed, query='{query}', {len(response.get('results') or [])} results")
             results = []
-            for item in response.get('results', []):
+            for item in response.get("results") or []:
+                if not isinstance(item, dict):
+                    continue
+                title = item.get("title")
+                url = item.get("url")
+                content = item.get("content")
+                published = item.get("published_date") or item.get("publishedDate")
+                if not isinstance(title, str) or not isinstance(url, str):
+                    continue
+                published = published if isinstance(published, str) else None
                 results.append(SearchResult(
-                    title=item.get('title', ''),
-                    snippet=item.get('content', '')[:500],  # 截取前500字
-                    url=item.get('url', ''),
-                    source=self._extract_domain(item.get('url', '')),
-                    published_date=item.get('published_date') or item.get('publishedDate'),
+                    title=title,
+                    snippet=content[:500] if isinstance(content, str) else "",
+                    url=url,
+                    source=self._extract_domain(url),
+                    published_date=published,
+                    published_date_raw=published,
                 ))
             
             return SearchResponse(
@@ -3361,9 +3370,23 @@ class SearchService:
         has_sector_signal = cls._contains_any_news_term(full_text, cls._SECTOR_NEWS_TERMS)
         has_macro_signal = cls._contains_any_news_term(full_text, cls._MACRO_NEWS_TERMS)
 
-        if direct_signal >= 38:
+        primary_us_subject = True
+        if stock_code and cls._is_us_stock(stock_code):
+            # A ticker in the excerpt, URL or secondary headline clause is background.
+            subject = re.sub(r"^(?:why\s+|how\s+|shares of\s+|stock of\s+|update\s+\d+\s*[-:]\s*)+", "", title.strip(), flags=re.I)
+            terms = (
+                *cls._stock_code_identity_terms(stock_code),
+                *cls._company_identity_terms(stock_name),
+                *(term for alias in english_aliases for term in cls._company_identity_terms(alias)),
+            )
+            primary_us_subject = any(re.match(rf"^\$?{re.escape(term)}(?:\b|(?=[\u4e00-\u9fff]))", subject, re.I)
+                                     for term in terms)
+            if re.search(r"^(?:\$?[\w.-]+)(?:['’]s)?\s+(?:supplier|customer|rival|partner|competitor|peers?)\b",
+                         subject, re.I):
+                primary_us_subject = False
+        if direct_signal >= 38 and primary_us_subject:
             category = cls._DIRECT_NEWS_CATEGORY
-        elif has_macro_signal and not direct_signal:
+        elif has_macro_signal and (not direct_signal or not primary_us_subject):
             category = cls._MACRO_NEWS_CATEGORY
             score = max(0, score - 12)
             add_reason("未命中目标公司身份，归为宏观/市场新闻")
@@ -3386,6 +3409,7 @@ class SearchService:
             relevance_category=category,
             relevance_reasons=reasons,
             retrieved_at=item.retrieved_at,
+            published_date_raw=item.published_date_raw,
         )
 
     _LOG_REASON_EXACT = {
@@ -3924,6 +3948,7 @@ class SearchService:
                             relevance_category=item.relevance_category,
                             relevance_reasons=item.relevance_reasons,
                             retrieved_at=item.retrieved_at,
+                            published_date_raw=item.published_date_raw,
                         )
                     )
                     continue
@@ -3947,6 +3972,7 @@ class SearchService:
                     relevance_category=item.relevance_category,
                     relevance_reasons=item.relevance_reasons,
                     retrieved_at=item.retrieved_at,
+                    published_date_raw=item.published_date_raw,
                 )
             )
         filtered_response = SearchResponse(
@@ -4008,6 +4034,7 @@ class SearchService:
                     relevance_category=item.relevance_category,
                     relevance_reasons=item.relevance_reasons,
                     retrieved_at=item.retrieved_at,
+                    published_date_raw=item.published_date_raw,
                 )
             )
         normalized_response = SearchResponse(
@@ -4641,6 +4668,7 @@ class SearchService:
 
         is_foreign = self._is_foreign_stock(stock_code)
         is_index_etf = self.is_index_or_etf(stock_code, stock_name)
+        is_us = self._is_us_stock(stock_code)
 
         if is_foreign:
             # Issue #2026: Foreign-ticker English alias resolution from the
@@ -4654,7 +4682,10 @@ class SearchService:
             search_dimensions = [
                 {
                     'name': 'latest_news',
-                    'query': f"{effective_name} {stock_code} latest news events",
+                    'query': (
+                        f'{effective_name} {stock_code} latest news (site:reuters.com OR site:sec.gov)'
+                        if is_us else f"{effective_name} {stock_code} latest news events"
+                    ),
                     'desc': 'latest news',
                     'tavily_topic': 'news',
                     'strict_freshness': True,
@@ -4697,6 +4728,14 @@ class SearchService:
                     'strict_freshness': False,
                 },
             ]
+            if is_us:
+                search_dimensions.insert(2, {
+                    'name': 'announcements',
+                    'query': f'{effective_name} {stock_code} "investor relations" press release SEC EDGAR filing',
+                    'desc': 'issuer and regulatory disclosures',
+                    'tavily_topic': None,
+                    'strict_freshness': True,
+                })
         else:
             search_dimensions = [
                 {
@@ -4755,7 +4794,7 @@ class SearchService:
                 },
             ]
         
-        search_days = self._effective_news_window_days()
+        search_days = max(7, self._effective_news_window_days()) if is_us else self._effective_news_window_days()
         target_per_dimension = 3
         provider_max_results = self._provider_request_size(target_per_dimension)
 
@@ -4821,6 +4860,7 @@ class SearchService:
                     response,
                     search_days=search_days,
                     max_results=provider_max_results,
+                    keep_unknown=is_us,
                     deduplicate=False,
                     log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
                 )
@@ -4851,10 +4891,11 @@ class SearchService:
                 filtered_response,
                 log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
             )
-            filtered_response = self._deduplicate_news_response(
-                filtered_response,
-                max_results=provider_max_results,
-            )
+            if not is_us:
+                filtered_response = self._deduplicate_news_response(
+                    filtered_response,
+                    max_results=provider_max_results,
+                )
             filtered_response = self._limit_search_response(
                 filtered_response,
                 max_results=target_per_dimension,

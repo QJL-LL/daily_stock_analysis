@@ -72,6 +72,13 @@ from src.agent.news_evidence import (
 from src.agent.stock_scope import sanitize_portfolio_context_for_llm
 from src.services.stock_code_utils import resolve_daily_stock_identity
 from src.services.empty_news import news_evidence_present
+from src.services.news_report import build_news_report, save_news_sidecar
+from src.services.news_quality import assess_news_claims, attach_translations, news_prompt, parse_timestamp, translation_prompt
+from src.services.us_market_data import collect_us_market_data, save_market_sidecars
+from src.services.us_report_quality import (
+    apply_us_report_quality, assess_us_quote, enforce_us_public_decision, project_us_quant,
+)
+from src.llm.generation_backend import GenerationError
 from src.formatters import strip_hidden_markdown_metadata
 from src.phase_decision_guardrail import apply_phase_decision_guardrails
 from src.services.daily_market_context import (
@@ -123,6 +130,8 @@ from src.core.trading_calendar import (
     get_effective_trading_date,
     get_market_for_stock,
     get_market_now,
+    get_next_trading_date,
+    get_trading_dates,
     is_market_open,
 )
 from data_provider.us_index_mapping import is_us_stock_code
@@ -798,6 +807,15 @@ class StockAnalysisPipeline:
                     f"falling back to historical closing price: {e}"
                 )
 
+            us_quote_quality = None
+            us_market_data = None
+            if market == "us":
+                if _is_current_stock_cancelled():
+                    return None
+                us_quote_quality = assess_us_quote(self._safe_to_dict(realtime_quote) or {}, market_phase_context_dict)
+                us_market_data = self._collect_us_market_data(code, market_phase_context_dict, us_quote_quality)
+            usable_quote = realtime_quote if us_quote_quality is None or us_quote_quality["status"] == "realtime" else None
+
             # 如果还是没有名称，使用代码作为名称
             log_stock_name = stock_name or code
             if not stock_name:
@@ -942,9 +960,9 @@ class StockAnalysisPipeline:
                 if historical_bars:
                     df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
                     # Issue #234: Augment with realtime for intraday MA calculation
-                    if self.config.enable_realtime_quote and realtime_quote:
+                    if market != "us" and self.config.enable_realtime_quote and usable_quote:
                         df = self._augment_historical_with_realtime(
-                            df, realtime_quote, code, market=market
+                            df, usable_quote, code, market=market
                         )
                     trend_result = self.trend_analyzer.analyze(df, code)
                     logger.info(
@@ -972,10 +990,12 @@ class StockAnalysisPipeline:
                     portfolio_context=portfolio_context,
                     market_structure_context=market_structure_context,
                     analysis_target=analysis_target,
+                    us_market_data=us_market_data,
                 )
 
             # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
             news_context = None
+            intel_results = {}
             persisted_intelligence_context = self._load_persisted_intelligence_context(
                 code=code,
                 stock_name=stock_name,
@@ -1060,6 +1080,19 @@ class StockAnalysisPipeline:
                     else persisted_intelligence_context
                 )
 
+            us_news_report = None
+            if market == "us":
+                us_news_report = build_news_report(
+                    (intel_results or {}).items(), search_available=news_result_count is not None,
+                    title_key=SearchService._dedup_title_key,
+                    as_of=parse_timestamp(market_phase_context_dict.get("market_local_time")),
+                )
+                if news_result_count is not None:
+                    news_result_count = us_news_report["latest_news_event_count"]
+                # Social sentiment and cached background are not current evidence.
+                news_context = news_prompt(us_news_report)
+                social_evidence_context = persisted_intelligence_context = None
+
             # Step 5: 获取分析上下文（技术面数据）
             self._emit_progress(58, f"{stock_name}：正在整理分析上下文")
             context = self._get_analysis_context_with_market_fallback(
@@ -1086,7 +1119,7 @@ class StockAnalysisPipeline:
             # Step 6: 增强上下文数据（添加实时行情、筹码、趋势分析结果、股票名称）
             enhanced_context = self._enhance_context(
                 context, 
-                realtime_quote, 
+                usable_quote,
                 chip_data,
                 trend_result,
                 stock_name,  # 传入股票名称
@@ -1095,6 +1128,13 @@ class StockAnalysisPipeline:
                 portfolio_context=portfolio_context,
             )
             enhanced_context["market_phase_context"] = market_phase_context_dict
+            if us_quote_quality is not None:
+                enhanced_context["us_quote_quality"] = us_quote_quality
+                enhanced_context["us_quant"] = us_market_data["indicators"]
+                if isinstance(enhanced_context.get("trend_analysis"), dict):
+                    enhanced_context["trend_analysis"].update({
+                        f"ma{n}": us_market_data["indicators"].get(f"ma{n}") for n in (5, 10, 20, 60, 120, 200)
+                    })
             self._attach_daily_market_context(
                 enhanced_context,
                 daily_market_context,
@@ -1225,7 +1265,7 @@ class StockAnalysisPipeline:
 
             # Step 7.7: price_position fallback
             if result:
-                fill_price_position_if_needed(result, trend_result, realtime_quote)
+                fill_price_position_if_needed(result, trend_result, usable_quote)
                 action_source_advice = getattr(result, "operation_advice", None)
                 stabilize_decision_with_structure(result, trend_result, fundamental_context)
                 adjustments = apply_phase_decision_guardrails(
@@ -1263,7 +1303,12 @@ class StockAnalysisPipeline:
                 sniper_context = enhanced_context
                 if trend_result is not None:
                     sniper_context = {**enhanced_context, "trend_result": self._safe_to_dict(trend_result)}
+                if us_market_data is not None:
+                    sniper_context = {**sniper_context, "trend_result": us_market_data["indicators"]}
                 validate_sniper_price_sanity(result, sniper_context)
+                if us_news_report is not None:
+                    self._attach_news_report(result, us_news_report)
+                    self._apply_us_report_checks(result, enhanced_context, market_phase_context_dict, us_market_data)
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
@@ -1376,7 +1421,12 @@ class StockAnalysisPipeline:
         enhanced['news_window_days'] = getattr(self.search_service, "news_window_days", 3)
         
         # 添加实时行情（兼容不同数据源的字段差异）
-        if realtime_quote:
+        us_quote_usable = True
+        if isinstance(market_phase_context, dict) and market_phase_context.get("market") == "us":
+            us_quote_usable = assess_us_quote(
+                self._safe_to_dict(realtime_quote) or {}, market_phase_context,
+            )["status"] == "realtime"
+        if realtime_quote and us_quote_usable:
             # 使用 getattr 安全获取字段，缺失字段返回 None 或默认值
             volume_ratio = getattr(realtime_quote, 'volume_ratio', None)
             quote_source = getattr(realtime_quote, 'source', None)
@@ -1443,7 +1493,8 @@ class StockAnalysisPipeline:
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        is_us = isinstance(market_phase_context, dict) and market_phase_context.get("market") == "us"
+        if not is_us and realtime_quote and us_quote_usable and trend_result and trend_result.ma5 > 0:
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
@@ -1910,6 +1961,7 @@ class StockAnalysisPipeline:
         portfolio_context: Optional[Dict[str, Any]] = None,
         market_structure_context: Optional[Dict[str, Any]] = None,
         analysis_target: Optional[AnalysisTarget] = None,
+        us_market_data: Optional[Dict[str, Any]] = None,
     ) -> Optional[AnalysisResult]:
         """
         使用 Agent 模式分析单只股票。
@@ -1964,18 +2016,35 @@ class StockAnalysisPipeline:
                 report_language=report_language,
             )
             
-            if realtime_quote:
+            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
+            us_quality = None
+            if market == "us":
+                us_quality = assess_us_quote(
+                    self._safe_to_dict(realtime_quote) or {}, market_phase_context or {},
+                )
+                initial_context["us_quote_quality"] = us_quality
+                initial_context["news_context"] = (
+                    "Use only eligible recent US news returned by tools and cite each material claim "
+                    "with its exact NEWS-ID and a verbatim source quote inside 「」. "
+                    "Label claims without matching evidence as unverified."
+                )
+                if us_quality["status"] != "realtime":
+                    initial_context["news_context"] += " Quote freshness is insufficient. Omit concrete trade levels."
+            if realtime_quote and (us_quality is None or us_quality["status"] == "realtime"):
                 initial_context["realtime_quote"] = self._safe_to_dict(realtime_quote)
+            usable_quote = realtime_quote if us_quality is None or us_quality["status"] == "realtime" else None
             if chip_data:
                 initial_context["chip_distribution"] = self._safe_to_dict(chip_data)
             if is_trend_result_populated(trend_result):
                 initial_context["trend_result"] = self._safe_to_dict(trend_result)
+            if us_market_data is not None:
+                initial_context["trend_result"] = us_market_data["indicators"]
 
             # Agent path: inject social sentiment as news_context so both
             # executor (_build_user_message) and orchestrator (ctx.set_data)
             # can consume it through the existing news_context channel
             social_evidence_context: Optional[str] = None
-            if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
+            if market != "us" and self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
                 if _is_current_stock_cancelled():
                     return None
                 try:
@@ -1996,6 +2065,8 @@ class StockAnalysisPipeline:
                 stock_name=stock_name,
                 market=("cn" if is_index else get_market_for_stock(normalize_stock_code(code)) or "cn"),
             )
+            if market == "us":
+                persisted_intelligence_context = None
             if persisted_intelligence_context:
                 existing = initial_context.get("news_context")
                 initial_context["news_context"] = (
@@ -2014,7 +2085,6 @@ class StockAnalysisPipeline:
                     is True
                 )
 
-            market = "cn" if is_index else get_market_for_stock(normalize_stock_code(code))
             if history_backfilled and not is_trend_result_populated(trend_result):
                 try:
                     from src.services.history_loader import get_frozen_target_date
@@ -2025,16 +2095,15 @@ class StockAnalysisPipeline:
                     historical_bars = self.db.get_data_range(code, start_date, end_date)
                     if historical_bars and len(historical_bars) >= 20:
                         df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
-                        if self.config.enable_realtime_quote and realtime_quote:
+                        if market != "us" and self.config.enable_realtime_quote and usable_quote:
                             df = self._augment_historical_with_realtime(
-                                df, realtime_quote, code, market=market
+                                df, usable_quote, code, market=market
                             )
                         refreshed_trend = self.trend_analyzer.analyze(df, code)
                         if is_trend_result_populated(refreshed_trend):
                             trend_result = refreshed_trend
-                            initial_context["trend_result"] = self._safe_to_dict(
-                                refreshed_trend
-                            )
+                            if us_market_data is None:
+                                initial_context["trend_result"] = self._safe_to_dict(refreshed_trend)
                 except Exception as e:
                     logger.warning(
                         "%s post-backfill trend analysis failed: %s",
@@ -2188,7 +2257,7 @@ class StockAnalysisPipeline:
                     getattr(result, "action", None)
                 )
                 action_chain_valid = pipeline_start_action is not None
-                fill_price_position_if_needed(result, trend_result, realtime_quote)
+                fill_price_position_if_needed(result, trend_result, usable_quote)
                 realtime_data = initial_context.get("realtime_quote", {})
                 if isinstance(realtime_data, dict):
                     result.current_price = realtime_data.get("price")
@@ -2327,6 +2396,17 @@ class StockAnalysisPipeline:
                     analysis_target=analysis_target,
                 )
             ]
+            if result is not None and us_quality is not None:
+                us_news_report = build_news_report(
+                    ((captured.dimension, captured.response) for captured in matching_news_responses),
+                    search_available=result.news_result_count is not None, title_key=SearchService._dedup_title_key,
+                    as_of=parse_timestamp((market_phase_context or {}).get("market_local_time")),
+                )
+                if result.news_result_count is not None:
+                    result.news_result_count = us_news_report["latest_news_event_count"]
+                result.news_evidence_present = bool(us_news_report["latest_news_event_count"])
+                self._attach_news_report(result, us_news_report)
+                self._apply_us_report_checks(result, initial_context, market_phase_context or {}, us_market_data)
             reused_items = 0
             if matching_news_responses:
                 try:
@@ -4846,6 +4926,8 @@ class StockAnalysisPipeline:
                         date_str = datetime.now().strftime('%Y%m%d')
                         filename = f"report_{date_str}_{stock_code}.md"
                         filepath = save_report(report_content, filename=filename)
+                        if filepath:
+                            self._save_news_sidecar(filepath, [result])
                         logger.info(f"[{stock_code}] Single-stock report saved locally: {filepath}")
                     except Exception as exc:
                         logger.warning(f"[{stock_code}] Failed to save single-stock report: {exc}")
@@ -4937,6 +5019,93 @@ class StockAnalysisPipeline:
                 )
                 logger.error(f"[{stock_code}] Single-stock push error: {e}")
 
+    def _attach_news_report(self, result: AnalysisResult, evidence) -> None:
+        result.news_evidence = evidence
+        dash = result.dashboard if isinstance(getattr(result, "dashboard", None), dict) else {}
+        intelligence = dash.get("intelligence") or {}
+        core = dash.get("core_conclusion") or {}
+        # These are model claims, including when an ID exists. A match is traceability, not fact checking.
+        texts = [getattr(result, "analysis_summary", None), getattr(result, "news_summary", None)]
+        for section, keys in (
+            (intelligence, ("latest_news", "positive_catalysts", "risk_alerts", "earnings_outlook")),
+            (core, ("one_sentence",)),
+        ):
+            if isinstance(section, dict):
+                for key in keys:
+                    value = section.get(key)
+                    texts.extend(value if isinstance(value, list) else [value])
+        unique = dict.fromkeys(text for text in texts if isinstance(text, str) and text.strip())
+        evidence["analysis_claims"] = [claim for text in unique for claim in assess_news_claims(evidence, text)]
+        prefix = {"en": "Unverified AI analysis", "ko": "미확인 AI 분석"}.get(
+            getattr(result, "report_language", "zh"), "AI 综合判断（未核实）",
+        )
+        for field, container in (("analysis_summary", vars(result)), ("one_sentence", core)):
+            text = container.get(field) if isinstance(container, dict) else None
+            if isinstance(text, str) and any(
+                claim["status"] == "unverified" for claim in assess_news_claims(evidence, text)
+            ):
+                container[field] = f"{prefix} · {text}"
+        result.news_summary = ""
+        if dash:
+            result.dashboard = {**dash, "intelligence": {}}
+        if _is_current_stock_cancelled():
+            return
+        prompt = translation_prompt(evidence)
+        if prompt:
+            try:
+                attach_translations(evidence, self.analyzer.generate_text(prompt, max_tokens=4096, temperature=0.0))
+            except (GenerationError, RuntimeError, ValueError) as exc:
+                logger.warning("News translation unavailable: %s", type(exc).__name__)
+
+    @staticmethod
+    def _collect_us_market_data(code, phase_context, quote_quality):
+        from data_provider.yfinance_fetcher import YfinanceFetcher
+
+        calendar = None
+        try:
+            import exchange_calendars
+            calendar = exchange_calendars.get_calendar("XNYS")
+        except (ImportError, KeyError, ValueError) as exc:
+            logger.warning("US history calendar unavailable: %s", type(exc).__name__)
+        fetcher = YfinanceFetcher()
+        def fetch(interval, end):
+            if _is_current_stock_cancelled():
+                return None
+            return fetcher.get_us_market_history(code, interval, end)
+
+        return collect_us_market_data(
+            code, phase_context, fetch, calendar, quote_quality["price"] if quote_quality["status"] == "realtime" else None,
+        )
+
+    @staticmethod
+    def _apply_us_report_checks(result, context, phase_context, market_data=None) -> None:
+        quality = context["us_quote_quality"]
+        signals = {
+            **(context.get("today") or {}),
+            **(context.get("trend_analysis") or {}),
+            **(context.get("trend_result") or {}),
+        }
+        if market_data is not None:
+            project_us_quant(result, market_data, quality)
+            signals = market_data["indicators"]
+        apply_us_report_quality(result, quality, phase_context, get_trading_dates, get_next_trading_date, signals)
+        if market_data is not None and not market_data["indicators"]:
+            quality["trade_levels_status"] = "withheld"
+            quality.setdefault("trade_level_warnings", []).append("daily_indicators_unavailable")
+        enforce_us_public_decision(result, quality, result.news_evidence)
+        result.news_evidence["market_data_quality"] = quality
+
+    @staticmethod
+    def _save_news_sidecar(filepath: str, results: List[AnalysisResult]) -> None:
+        try:
+            save_news_sidecar(filepath, results)
+        except OSError as exc:
+            logger.error("Failed to save news evidence JSON: %s", exc)
+        try:
+            save_market_sidecars(filepath, results)
+        except OSError as exc:
+            logger.error("Failed to save US market sidecars: %s", exc)
+
     def _save_local_report(
         self,
         results: List[AnalysisResult],
@@ -4958,6 +5127,7 @@ class StockAnalysisPipeline:
             if filepath:
                 filepath = str(filepath)
                 self._last_local_report_path = filepath
+                self._save_news_sidecar(filepath, results)
                 logger.info(f"Decision dashboard daily report saved: {filepath}")
                 return filepath
             self._last_local_report_error = "notifier returned empty report path"
@@ -4970,6 +5140,7 @@ class StockAnalysisPipeline:
         fallback_path = self._fallback_save_report_to_file(report)
         if fallback_path:
             self._last_local_report_path = fallback_path
+            self._save_news_sidecar(fallback_path, results)
             self._last_local_report_error = None
             logger.warning("Fallback local report save succeeded: %s", fallback_path)
             return fallback_path

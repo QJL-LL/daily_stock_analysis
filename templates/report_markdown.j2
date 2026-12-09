@@ -9,7 +9,7 @@
 ## 📊 {{ labels.summary_heading }}
 
 {% for e in enriched %}
-{{ e.signal_emoji }} **{{ e.stock_name }}({{ e.result.code }})**: {{ e.signal_text }} | {{ labels.score_label }} {{ e.result.sentiment_score }} | {{ e.localized_trend_prediction }}
+{{ e.signal_emoji }} **{{ e.stock_name }}({{ e.result.code }})**: {{ e.signal_text }} | {{ labels.score_label }} {{ score_label(e.result) }} | {{ e.localized_trend_prediction }}
 {% if summary_only and e.empty_news_disclosure %}
 {{ e.empty_news_disclosure }}
 {% endif %}
@@ -91,7 +91,7 @@
 
 {% set price_data = data_persp.get('price_position', {}) %}
 {% if price_data %}
-| {{ labels.price_metrics_label }} | {{ labels.metric_value_label }} |
+| {{ labels.price_metrics_label }}{% if price_data.get('currency') == 'USD' %} (USD){% endif %} | {{ labels.metric_value_label }} |
 |---------|------|
 | {{ labels.current_price_label }} | {{ md_cell(price_data.get('current_price')) }} |
 | {{ labels.ma5_label }} | {{ md_cell(price_data.get('ma5')) }} |

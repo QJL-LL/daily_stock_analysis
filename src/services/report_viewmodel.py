@@ -608,7 +608,9 @@ def build_stock_viewmodel(
     action = _text(display_action_fields_for_result(result, report_language=lang).get("action")) or "watch"
     bucket = _text(display_decision_type_for_result(result, report_language=lang)) or "hold"
     signal_text = _text(display_operation_advice_for_result(result, report_language=lang))
-    score_raw = _to_float(getattr(result, "sentiment_score", None))
+    from src.services.us_report_quality import public_score
+
+    score_raw = _to_float(public_score(result))
     score = int(round(score_raw)) if score_raw is not None else None
     _, signal_emoji, _ = get_signal_level(
         _SIGNAL_ACTION.get(action, action) or signal_text, score if score is not None else 50, lang

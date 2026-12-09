@@ -69,6 +69,8 @@ from src.utils.data_processing import (
     signal_attribution_weight_items,
     normalize_model_used,
 )
+from src.services.news_report import append_news_report
+from src.services.us_report_quality import public_score, score_label
 from src.services.report_renderer import (
     build_checklist_markdown_lines,
     clean_position_value,
@@ -1296,7 +1298,8 @@ class NotificationService(
         )
 
         buy_count, sell_count, hold_count = self._count_display_decisions(results, report_language)
-        avg_score = sum(r.sentiment_score for r in results) / len(results) if results else 0
+        scores = [value for result in results if (value := public_score(result)) is not None]
+        avg_score = f"{sum(scores) / len(scores):.1f}" if scores else "—"
 
         report_lines.extend([
             f"## 📊 {labels['summary_heading']}",
@@ -1306,7 +1309,7 @@ class NotificationService(
             f"| 🟢 {labels['buy_label']} | **{buy_count}** {labels['stock_unit_compact']} |",
             f"| 🟡 {labels['watch_label']} | **{hold_count}** {labels['stock_unit_compact']} |",
             f"| 🔴 {labels['sell_label']} | **{sell_count}** {labels['stock_unit_compact']} |",
-            f"| 📈 {labels['avg_score_label']} | **{avg_score:.1f}** |",
+            f"| 📈 {labels['avg_score_label']} | **{avg_score}** |",
             "",
             "---",
             "",
@@ -1320,7 +1323,7 @@ class NotificationService(
                 report_lines.append(
                     f"{emoji} **{self._get_display_name(r, report_language)}({r.code})**: "
                     f"{signal_text} | "
-                    f"{labels['score_label']} {r.sentiment_score} | "
+                    f"{labels['score_label']} {score_label(r)} | "
                     f"{localize_trend_prediction(r.trend_prediction, report_language)}"
                 )
                 news_disclosure = self._empty_news_disclosure(r, report_language)
@@ -1337,7 +1340,7 @@ class NotificationService(
                     f"### {emoji} {self._get_display_name(result, report_language)} ({result.code})",
                     "",
                     f"**{labels['action_advice_label']}：{signal_text}** | "
-                    f"**{labels['score_label']}：{result.sentiment_score}** | "
+                    f"**{labels['score_label']}：{score_label(result)}** | "
                     f"**{labels['trend_label']}：{localize_trend_prediction(result.trend_prediction, report_language)}** | "
                     f"**Confidence：{confidence_stars}**",
                     "",
@@ -1654,7 +1657,7 @@ class NotificationService(
                 },
             )
             if out:
-                return out
+                return append_news_report(out, results, report_language)
 
         if report_date is None:
             report_date = datetime.now().strftime('%Y-%m-%d')
@@ -1684,7 +1687,7 @@ class NotificationService(
                 report_lines.append(
                     f"{signal_emoji} **{display_name}({r.code})**: "
                     f"{signal_text} | "
-                    f"{labels['score_label']} {r.sentiment_score} | "
+                    f"{labels['score_label']} {score_label(r)} | "
                     f"{localize_trend_prediction(r.trend_prediction, report_language)}"
                 )
                 if self._report_summary_only:
@@ -1809,8 +1812,9 @@ class NotificationService(
                     # 价格位置
                     if price_data:
                         bias_status = price_data.get('bias_status', 'N/A')
+                        price_currency = " (USD)" if price_data.get("currency") == "USD" else ""
                         report_lines.extend([
-                            f"| {labels['price_metrics_label']} | {labels['metric_value_label']} |",
+                            f"| {labels['price_metrics_label']}{price_currency} | {labels['metric_value_label']} |",
                             "|---------|------|",
                             f"| {labels['current_price_label']} | {price_data.get('current_price', 'N/A')} |",
                             f"| {labels['ma5_label']} | {price_data.get('ma5', 'N/A')} |",
@@ -1975,7 +1979,7 @@ class NotificationService(
         if models:
             report_lines.append(f"*{labels['analysis_model_label']}：{', '.join(models)}*")
 
-        return "\n".join(report_lines)
+        return append_news_report("\n".join(report_lines), results, report_language)
 
     def generate_wechat_dashboard(self, results: List[AnalysisResult]) -> str:
         """
@@ -2029,7 +2033,7 @@ class NotificationService(
                 lines.append(
                     f"{signal_emoji} **{stock_name}({r.code})**: "
                     f"{signal_text} | "
-                    f"{labels['score_label']} {r.sentiment_score} | "
+                    f"{labels['score_label']} {score_label(r)} | "
                     f"{localize_trend_prediction(r.trend_prediction, report_language)}"
                 )
                 news_disclosure = self._empty_news_disclosure(r, report_language)
@@ -2196,14 +2200,15 @@ class NotificationService(
         sorted_results = sorted(results, key=lambda x: x.sentiment_score, reverse=True)
 
         buy_count, sell_count, hold_count = self._count_display_decisions(results, report_language)
-        avg_score = sum(r.sentiment_score for r in results) / len(results) if results else 0
+        scores = [value for result in results if (value := public_score(result)) is not None]
+        avg_score = f"{sum(scores) / len(scores):.0f}" if scores else "—"
 
         lines = [
             f"## 📅 {report_date} {labels['report_title']}",
             "",
             f"> {labels['analyzed_prefix']} **{len(results)}** {labels['stock_unit_compact']} | "
             f"🟢{labels['buy_label']}:{buy_count} 🟡{labels['watch_label']}:{hold_count} 🔴{labels['sell_label']}:{sell_count} | "
-            f"{labels['avg_score_label']}:{avg_score:.0f}",
+            f"{labels['avg_score_label']}:{avg_score}",
         ]
         self._append_market_status_line(lines, results, report_language)
 
@@ -2215,7 +2220,7 @@ class NotificationService(
             lines.append(f"### {emoji} {self._get_display_name(result, report_language)}({result.code})")
             lines.append(
                 f"**{signal_text}** | "
-                f"{labels['score_label']}:{result.sentiment_score} | "
+                f"{labels['score_label']}:{score_label(result)} | "
                 f"{localize_trend_prediction(result.trend_prediction, report_language)}"
             )
             news_disclosure = self._empty_news_disclosure(result, report_language)
@@ -2307,7 +2312,7 @@ class NotificationService(
             lines.append(
                 f"**{name}({r.code})** {emoji} "
                 f"{signal_text} | "
-                f"{labels['score_label']} {r.sentiment_score} | {one}"
+                f"{labels['score_label']} {score_label(r)} | {one}"
             )
             news_disclosure = self._empty_news_disclosure(r, report_language)
             if news_disclosure:
@@ -2348,7 +2353,7 @@ class NotificationService(
         lines = [
             f"## {signal_emoji} {stock_name} ({result.code})",
             "",
-            f"> {report_date} | {labels['score_label']}: **{result.sentiment_score}** | {localize_trend_prediction(result.trend_prediction, report_language)}",
+            f"> {report_date} | {labels['score_label']}: **{score_label(result)}** | {localize_trend_prediction(result.trend_prediction, report_language)}",
             "",
         ]
 
@@ -2477,7 +2482,7 @@ class NotificationService(
                 lines.append(f"*{labels['analysis_model_label']}: {model_used}*")
         lines.append(f"*{labels['not_investment_advice']}*")
 
-        return "\n".join(lines)
+        return append_news_report("\n".join(lines), [result], report_language)
 
     # Display name mapping for realtime data sources
     _SOURCE_DISPLAY_NAMES = {
@@ -3423,7 +3428,7 @@ class NotificationBuilder:
             name = get_localized_stock_name(r.name, r.code, report_language)
             lines.append(
                 f"{emoji} {name}({r.code}): {display_advice} | "
-                f"{labels['score_label']} {r.sentiment_score}"
+                f"{labels['score_label']} {score_label(r)}"
             )
 
         return "\n".join(lines)

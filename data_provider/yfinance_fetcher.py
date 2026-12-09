@@ -17,7 +17,7 @@ YfinanceFetcher - 兜底数据源 (Priority 4)
 import csv
 import logging
 import math
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from typing import Optional, List, Dict, Any
 from urllib.error import HTTPError, URLError
@@ -591,6 +591,56 @@ class YfinanceFetcher(BaseFetcher):
         """
         return is_us_stock_code(stock_code)
 
+    def get_us_market_history(self, code: str, interval: str, end: Optional[date]) -> pd.DataFrame:
+        """Request provider-native OHLCV without applying dividend adjustment."""
+        import yfinance as yf
+
+        options = {
+            "interval": interval, "prepost": interval != "1d", "auto_adjust": False,
+            "actions": False, "keepna": True, "timeout": 6, "raise_errors": True,
+        }
+        if interval == "1d":
+            if end is None:
+                raise ValueError("Expected a completed daily cutoff")
+            options.update(start=(end - timedelta(days=730)).isoformat(),
+                           end=(end + timedelta(days=1)).isoformat())
+        elif interval in {"5m", "15m", "60m"}:
+            options["period"] = "5d"
+        else:
+            raise ValueError("Unsupported US history interval")
+        return yf.Ticker(self._convert_stock_code(code)).history(**options)
+
+    @staticmethod
+    def _us_timed_quote(code: str, info: Dict[str, Any]) -> Optional[UnifiedRealtimeQuote]:
+        """Only use price and timestamp from the same named Yahoo market state."""
+        state = {
+            "PRE": ("preMarket", "premarket"),
+            "REGULAR": ("regularMarket", "regular"),
+            "POST": ("postMarket", "postmarket"),
+        }.get(str(info.get("marketState") or "").upper())
+        if state is None or str(info.get("currency") or "").upper() != "USD":
+            return None
+        key, phase = state
+        price = _safe_float(info.get(f"{key}Price"))
+        epoch = _safe_float(info.get(f"{key}Time"))
+        if price is None or not math.isfinite(price) or price <= 0 or epoch is None or epoch <= 0:
+            return None
+        try:
+            stamp = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+        delay = _safe_float(info.get("exchangeDataDelayedBy"))
+        baseline = _safe_float(info.get("regularMarketPrice" if phase == "postmarket" else "regularMarketPreviousClose"))
+        pct = 100 * (price / baseline - 1) if baseline is not None and math.isfinite(baseline) and baseline > 0 else None
+        return UnifiedRealtimeQuote(
+            code=code, name=str(info.get("shortName") or info.get("longName") or code),
+            source=RealtimeSource.YFINANCE, quote_provider="yahoo_finance", market="us", currency="USD",
+            quote_session=phase, provider_timestamp=stamp.isoformat(), price=price,
+            delay_minutes=delay if delay is not None and math.isfinite(delay) and delay >= 0 else None,
+            change_pct=pct,
+            quote_type=str(info.get("quoteType") or "").upper() or None,
+        )
+
     def _get_us_stock_quote_from_stooq(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:
         """
         使用 Stooq 为美股实时行情提供免密钥兜底。
@@ -902,6 +952,16 @@ class YfinanceFetcher(BaseFetcher):
             logger.debug(f"[Yfinance] Fetching {symbol} realtime quote")
 
             ticker = yf.Ticker(symbol)
+            ticker_info = None
+            if is_us_symbol:
+                try:
+                    ticker_info = ticker.info or {}
+                except Exception as exc:
+                    logger.debug("Yahoo US quote metadata unavailable for %s: %s", symbol, type(exc).__name__)
+                    ticker_info = {}
+                timed = self._us_timed_quote(quote_code, ticker_info)
+                if timed is not None:
+                    return timed
             provider_timestamp = None
             quote_date = None
             used_fast_info = False
@@ -945,10 +1005,11 @@ class YfinanceFetcher(BaseFetcher):
                 market_cap = None
 
             # 获取股票名称与 provider 元数据
-            try:
-                ticker_info = ticker.info or {}
-            except Exception:
-                ticker_info = {}
+            if ticker_info is None:
+                try:
+                    ticker_info = ticker.info or {}
+                except Exception:
+                    ticker_info = {}
 
             if used_fast_info:
                 # fast_info does not expose the quote session.  In current
@@ -1037,6 +1098,8 @@ class YfinanceFetcher(BaseFetcher):
                 code=quote_code,
                 name=name,
                 source=RealtimeSource.FALLBACK,
+                quote_provider="yahoo_finance",
+                quote_session="daily_reference" if is_us_symbol else None,
                 market=suffix_market or ("hk" if _is_hk_market(stock_code) else "us" if is_us_symbol else None),
                 currency=str(ticker_info.get("currency") or "").upper() or None,
                 quote_type=str(ticker_info.get("quoteType") or "").upper() or None,

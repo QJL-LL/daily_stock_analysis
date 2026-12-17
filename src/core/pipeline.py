@@ -75,6 +75,7 @@ from src.services.empty_news import news_evidence_present
 from src.services.news_report import build_news_report, save_news_sidecar
 from src.services.news_quality import assess_news_claims, attach_translations, news_prompt, parse_timestamp, translation_prompt
 from src.services.us_market_data import collect_us_market_data, save_market_sidecars
+from src.services.us_intraday_forecast import build_us_intraday_forecast, save_forecast_sidecars
 from src.services.us_report_quality import (
     apply_us_report_quality, assess_us_quote, enforce_us_public_decision, project_us_quant,
 )
@@ -5114,6 +5115,26 @@ class StockAnalysisPipeline:
         if market_data is not None:
             project_us_quant(result, market_data, quality)
             signals = market_data["indicators"]
+            premarket_price = (
+                quality.get("price")
+                if quality.get("status") == "realtime" and quality.get("market_phase") == "premarket"
+                else None
+            )
+            forecast_date = (phase_context or {}).get("session_date")
+            if (phase_context or {}).get("phase") in {"postmarket", "non_trading"} or (
+                phase_context or {}
+            ).get("is_trading_day") is False:
+                try:
+                    session_day = date.fromisoformat(str(forecast_date))
+                    next_session = get_next_trading_date("us", session_day)
+                    forecast_date = next_session.isoformat() if next_session is not None else None
+                except (TypeError, ValueError):
+                    forecast_date = None
+            result.us_price_forecast = build_us_intraday_forecast(
+                market_data,
+                forecast_date=forecast_date,
+                premarket_price=premarket_price,
+            )
         apply_us_report_quality(result, quality, phase_context, get_trading_dates, get_next_trading_date, signals)
         if market_data is not None and not market_data["indicators"]:
             quality["trade_levels_status"] = "withheld"
@@ -5131,6 +5152,10 @@ class StockAnalysisPipeline:
             save_market_sidecars(filepath, results)
         except OSError as exc:
             logger.error("Failed to save US market sidecars: %s", exc)
+        try:
+            save_forecast_sidecars(filepath, results)
+        except OSError as exc:
+            logger.error("Failed to save US forecast sidecars: %s", exc)
 
     def _save_local_report(
         self,

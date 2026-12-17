@@ -1,0 +1,217 @@
+import csv
+import json
+import math
+from datetime import date
+from types import SimpleNamespace
+
+import exchange_calendars
+import pytest
+
+from src.analyzer import AnalysisResult, GeminiAnalyzer
+from src.core.pipeline import StockAnalysisPipeline
+from src.services.us_intraday_forecast import (
+    WINDOWS,
+    build_us_intraday_forecast,
+    forecast_report_lines,
+    save_forecast_sidecars,
+)
+
+
+XNYS = exchange_calendars.get_calendar("XNYS")
+
+
+def _market_data(*, count=520, split=False, code="NVDA"):
+    sessions = XNYS.sessions_in_range("2024-01-02", "2026-12-11")[-count:]
+    rows = []
+    for index, stamp in enumerate(sessions):
+        adjusted_close = 80 + index * 0.08 + math.sin(index / 9) * 2
+        adjusted_open = adjusted_close - math.sin(index / 5) * 0.7
+        adjusted_high = max(adjusted_open, adjusted_close) + 1.2 + (index % 5) * 0.08
+        adjusted_low = min(adjusted_open, adjusted_close) - 1.0 - (index % 7) * 0.06
+        raw_multiplier = 2.0 if split and index < len(sessions) // 2 else 1.0
+        rows.append({
+            "session_date": stamp.date().isoformat(),
+            "open": adjusted_open * raw_multiplier,
+            "high": adjusted_high * raw_multiplier,
+            "low": adjusted_low * raw_multiplier,
+            "close": adjusted_close * raw_multiplier,
+            "adj_close": adjusted_close,
+            "volume": 1_000_000 / raw_multiplier,
+        })
+    last = rows[-1]["session_date"]
+    return {
+        "code": code,
+        "source": "yahoo_finance",
+        "timezone": "America/New_York",
+        "as_of": "2026-12-14T08:15:00-05:00",
+        "forecast_date": "2026-12-14",
+        "daily_indicators_date": last,
+        "indicators": {"volatility20_annualized": 0.31},
+        "series": {"1d": {"rows": rows}},
+    }
+
+
+def test_fixed_windows_quantiles_intervals_and_probability_bounds_are_deterministic():
+    data = _market_data()
+    first = build_us_intraday_forecast(
+        data,
+        forecast_date="2026-12-14",
+        target_prices=[100, 120, 500],
+        generated_at="2026-12-14T13:00:00Z",
+    )
+    second = build_us_intraday_forecast(
+        data,
+        forecast_date="2026-12-14",
+        target_prices=[100, 120, 500],
+        generated_at="2026-12-14T13:00:00Z",
+    )
+    assert first == second
+    assert first["status"] == "available" and first["primary_window"] == 252
+    assert first["forecast_date"] == "2026-12-14"
+    for window in WINDOWS:
+        forecast = first["forecasts"][str(window)]
+        assert forecast["sample_size"] == window
+        for side in ("high", "low"):
+            quantiles = list(forecast[side]["quantiles"].values())
+            assert quantiles == sorted(quantiles)
+            assert forecast[side]["interval_50"] == [quantiles[1], quantiles[3]]
+            assert forecast[side]["interval_80"] == [quantiles[0], quantiles[4]]
+        for probability in forecast["touch_probabilities"]:
+            lower, upper = probability["confidence_interval_95"]
+            assert 0 <= lower <= probability["probability"] <= upper <= 1
+            assert probability["sample_size"] == window
+
+
+def test_split_adjustment_produces_same_forecast_as_already_adjusted_history():
+    adjusted = build_us_intraday_forecast(_market_data(split=False), generated_at="fixed")
+    split = build_us_intraday_forecast(_market_data(split=True), generated_at="fixed")
+    assert split["previous_close"] == pytest.approx(adjusted["previous_close"])
+    assert split["atr14"] == pytest.approx(adjusted["atr14"])
+    assert split["forecasts"] == adjusted["forecasts"]
+    assert any("adjustment" in warning for warning in split["warnings"])
+
+
+def test_walk_forward_is_out_of_sample_and_reports_all_fixed_windows_and_baselines():
+    forecast = build_us_intraday_forecast(_market_data(), generated_at="fixed")
+    for window in WINDOWS:
+        result = forecast["backtests"][str(window)]
+        assert result["status"] == "available"
+        assert result["leakage_check_passed"] is True
+        assert result["sample_size"] >= 20
+        assert set(result["baselines"]) == {"previous_close", "one_atr"}
+        for side in ("high", "low"):
+            assert result[side]["mae"] >= 0
+            assert result[side]["rmse"] >= result[side]["mae"]
+            assert result[side]["mape_pct"] >= 0
+            assert set(result[side]["quantile_loss"]) == {"p10", "p25", "p50", "p75", "p90"}
+            assert 0 <= result[side]["interval_50_coverage"] <= 1
+            assert 0 <= result[side]["interval_80_coverage"] <= 1
+        calibration = result["touch_probability_calibration"]
+        assert 0 <= calibration["up_brier_score"] <= 1
+        assert 0 <= calibration["down_brier_score"] <= 1
+    assert all(row["training_end"] < row["forecast_date"] for row in forecast["backtest_rows"])
+
+
+def test_insufficient_or_stale_data_never_fabricates_forecast_or_accuracy():
+    undated_data = _market_data()
+    undated_data.pop("forecast_date")
+    undated = build_us_intraday_forecast(undated_data, generated_at="fixed")
+    assert undated["status"] == "unavailable" and undated["reason"] == "forecast_session_unverified"
+
+    insufficient = build_us_intraday_forecast(_market_data(count=50), generated_at="fixed")
+    assert insufficient["status"] == "unavailable"
+    assert insufficient["reason"] == "insufficient_training_samples"
+    assert all(item["status"] == "unavailable" for item in insufficient["forecasts"].values())
+    assert all(item["status"] == "unavailable" for item in insufficient["backtests"].values())
+
+    stale_data = _market_data()
+    stale_data["daily_indicators_date"] = "2020-01-01"
+    stale = build_us_intraday_forecast(stale_data, generated_at="fixed")
+    assert stale["status"] == "unavailable"
+    assert stale["reason"] == "daily_data_missing_stale_or_not_cut_off"
+
+    abnormal_data = _market_data()
+    abnormal_data["series"]["1d"]["rows"][250]["open"] *= 2
+    abnormal_data["series"]["1d"]["rows"][250]["high"] *= 2
+    abnormal_data["series"]["1d"]["rows"][250]["low"] *= 2
+    abnormal_data["series"]["1d"]["rows"][250]["close"] *= 2
+    abnormal_data["series"]["1d"]["rows"][250]["adj_close"] = None
+    abnormal = build_us_intraday_forecast(abnormal_data, generated_at="fixed")
+    assert abnormal["status"] == "unavailable"
+    assert abnormal["reason"] == "possible_unadjusted_corporate_action_or_abnormal_price_jump"
+
+
+def test_premarket_is_disclosed_but_not_used_without_matching_point_in_time_history():
+    baseline = build_us_intraday_forecast(_market_data(), generated_at="fixed")
+    premarket = build_us_intraday_forecast(_market_data(), generated_at="fixed", premarket_price=123.45)
+    assert premarket["premarket"] == {
+        "price": 123.45,
+        "used": False,
+        "reason": "matching_point_in_time_history_unavailable",
+        "historical_sample_size": 0,
+    }
+    assert premarket["forecasts"] == baseline["forecasts"]
+    assert "premarket_quote_disclosed_but_not_used_without_matching_historical_snapshots" in premarket["limitations"]
+
+
+def test_exchange_sessions_and_sidecars_and_report_output(tmp_path):
+    data = _market_data(code="AAPL")
+    forecast = build_us_intraday_forecast(data, forecast_date="2026-12-14", generated_at="fixed")
+    assert all(XNYS.is_session(row["session_date"]) for row in data["series"]["1d"]["rows"])
+    result = SimpleNamespace(us_price_forecast=forecast)
+    report = tmp_path / "report.md"
+    report.write_text("# report", encoding="utf-8")
+    save_forecast_sidecars(str(report), [result])
+
+    payload = json.loads((tmp_path / "report.forecast.json").read_text(encoding="utf-8"))
+    assert payload["stocks"][0]["code"] == "AAPL"
+    assert "backtest_rows" not in payload["stocks"][0]
+    with (tmp_path / "report.forecast_backtest.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows and {row["window"] for row in rows} == {"60", "120", "252"}
+    assert all(row["training_end"] < row["forecast_date"] for row in rows)
+
+    markdown = "\n".join(forecast_report_lines(forecast, "zh"))
+    assert "美股日内价格预测" in markdown
+    assert "P10" in markdown and "滚动样本外回测" in markdown
+    assert "yahoo_finance" in markdown and "盘前条件预测" in markdown
+
+
+def test_us_turnover_uses_usd_in_prompt_and_market_snapshot():
+    analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+    assert analyzer._format_amount(250_000_000, currency="USD") == "2.50 亿美元"
+    snapshot = analyzer._build_market_snapshot({
+        "code": "TSLA",
+        "date": "2026-12-14",
+        "today": {"open": 100, "high": 105, "low": 98, "close": 103, "amount": 250_000_000},
+        "yesterday": {"close": 100},
+        "realtime": {"currency": "USD"},
+    })
+    assert snapshot["amount"] == "2.50 亿美元"
+    assert "人民币" not in snapshot["amount"] and "亿元" not in snapshot["amount"]
+
+
+def test_pipeline_attaches_forecast_and_moves_postmarket_or_holiday_to_next_session(monkeypatch):
+    market = _market_data(code="TSLA")
+    quality = {
+        "status": "fallback", "provider": "yahoo_finance", "price": None,
+        "currency": "USD", "market_phase": "daily_reference",
+        "reported_delay_minutes": None, "observed_age_seconds": None,
+        "provider_timestamp": None, "trade_levels_status": "withheld",
+    }
+    market["quote"] = quality
+    result = AnalysisResult(
+        code="TSLA", name="Tesla", sentiment_score=50, trend_prediction="震荡",
+        operation_advice="观望", dashboard={}, news_evidence={},
+    )
+    context = {"us_quote_quality": quality, "today": {}, "trend_analysis": {}, "trend_result": {}}
+    phase = {
+        "phase": "postmarket", "session_date": "2026-12-18", "is_trading_day": True,
+        "market_local_time": "2026-12-18T17:00:00-05:00",
+    }
+    monkeypatch.setattr("src.core.pipeline.get_next_trading_date", lambda market_name, day: date(2026, 12, 21))
+    monkeypatch.setattr("src.core.pipeline.get_trading_dates", lambda *args: ())
+    StockAnalysisPipeline._apply_us_report_checks(result, context, phase, market)
+    assert result.us_price_forecast["forecast_date"] == "2026-12-21"
+    assert result.us_price_forecast["status"] == "available"
+    assert result.us_price_forecast["quote_quality"]["status"] == "fallback"

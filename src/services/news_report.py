@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from src.services.news_quality import WINDOWS, classify_source, evidence_id, publication_window, same_event
 from src.services.us_market_data import market_report_lines
+from src.services.us_intraday_forecast import forecast_report_lines
 
 
 # A match describes what the headline mentions. It never asserts an event occurred.
@@ -259,6 +260,7 @@ def append_news_report(markdown, results, language):
                                     "영향을 판단하기에 원본 정보가 부족합니다.")
             lines.append(f"- {label('潜在影响及依据', 'Potential impact and basis', '잠재 영향과 근거')} · {_plain(impact_text)}")
         lines.extend(market_report_lines(getattr(result, "us_market_data", None), language))
+        lines.extend(forecast_report_lines(getattr(result, "us_price_forecast", None), language))
         sections.append("\n".join(lines))
     return "\n\n".join([markdown.rstrip(), *sections]) if sections else markdown
 

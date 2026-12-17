@@ -257,5 +257,8 @@ def enforce_us_public_decision(result, quality, evidence):
     }
     dash["battle_plan"] = {}
     dash["phase_decision"] = {"next_check_time": quality.get("next_check_time"), "immediate_action": text}
-    for key in ("strategy_synthesis", "signal_attribution", "agent_disagreement_explanation"):
+    # Keep the deterministic Pipeline explanation. Unlike model-authored
+    # strategy/signal payloads, it records how the public action was derived
+    # and remains useful when the fail-closed policy withholds trade levels.
+    for key in ("strategy_synthesis", "signal_attribution"):
         dash.pop(key, None)

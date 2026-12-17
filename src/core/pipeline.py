@@ -380,6 +380,19 @@ def _supports_explicit_keyword(callable_obj: Any, keyword: str) -> bool:
         return False
 
 
+def _merge_unverified_news_background(guidance: str, background: Optional[str]) -> str:
+    """Preserve prefetched context without promoting it to current evidence."""
+    text = str(background or "").strip()
+    if not text:
+        return guidance
+    return (
+        f"{guidance}\n\n"
+        "Unverified background context follows. It is excluded from latest-news scoring; "
+        "do not use it as confirmed evidence or a deterministic investment basis:\n"
+        f"{text}"
+    )
+
+
 # 防御性 guard：当实例绕过 __init__（如测试中 __new__）构造时，
 # double-check 初始化 _single_stock_notify_lock 仍然线程安全。
 _SINGLE_STOCK_NOTIFY_LOCK_INIT_GUARD = threading.Lock()
@@ -1082,6 +1095,7 @@ class StockAnalysisPipeline:
 
             us_news_report = None
             if market == "us":
+                prefetched_news_context = news_context
                 us_news_report = build_news_report(
                     (intel_results or {}).items(), search_available=news_result_count is not None,
                     title_key=SearchService._dedup_title_key,
@@ -1090,7 +1104,10 @@ class StockAnalysisPipeline:
                 if news_result_count is not None:
                     news_result_count = us_news_report["latest_news_event_count"]
                 # Social sentiment and cached background are not current evidence.
-                news_context = news_prompt(us_news_report)
+                news_context = _merge_unverified_news_background(
+                    news_prompt(us_news_report),
+                    prefetched_news_context,
+                )
                 social_evidence_context = persisted_intelligence_context = None
 
             # Step 5: 获取分析上下文（技术面数据）
@@ -2044,18 +2061,17 @@ class StockAnalysisPipeline:
             # executor (_build_user_message) and orchestrator (ctx.set_data)
             # can consume it through the existing news_context channel
             social_evidence_context: Optional[str] = None
-            if market != "us" and self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
+            if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
                 if _is_current_stock_cancelled():
                     return None
                 try:
                     social_context = self.social_sentiment_service.get_social_context(code)
                     if social_context:
                         social_evidence_context = social_context
-                        existing = initial_context.get("news_context")
-                        if existing:
-                            initial_context["news_context"] = existing + "\n\n" + social_context
-                        else:
-                            initial_context["news_context"] = social_context
+                        initial_context["news_context"] = _merge_unverified_news_background(
+                            initial_context.get("news_context", ""),
+                            social_context,
+                        )
                         logger.info(f"[{code}] Agent mode: social sentiment data injected into news_context")
                 except Exception as e:
                     logger.warning(f"[{code}] Agent mode: social sentiment fetch failed: {e}")
@@ -2402,8 +2418,15 @@ class StockAnalysisPipeline:
                     search_available=result.news_result_count is not None, title_key=SearchService._dedup_title_key,
                     as_of=parse_timestamp((market_phase_context or {}).get("market_local_time")),
                 )
-                if result.news_result_count is not None:
-                    result.news_result_count = us_news_report["latest_news_event_count"]
+                # Keep the matched response count for the established Agent
+                # disclosure/persistence contract. Eligibility for latest-news
+                # claims is tracked separately, so stale/background items
+                # cannot become deterministic investment evidence.
+                if result.news_result_count is not None and matching_news_responses:
+                    result.news_result_count = sum(
+                        len(getattr(captured.response, "results", ()) or ())
+                        for captured in matching_news_responses
+                    )
                 result.news_evidence_present = bool(us_news_report["latest_news_event_count"])
                 self._attach_news_report(result, us_news_report)
                 self._apply_us_report_checks(result, initial_context, market_phase_context or {}, us_market_data)
@@ -5052,8 +5075,11 @@ class StockAnalysisPipeline:
             return
         prompt = translation_prompt(evidence)
         if prompt:
+            generate_text = getattr(getattr(self, "analyzer", None), "generate_text", None)
+            if not callable(generate_text):
+                return
             try:
-                attach_translations(evidence, self.analyzer.generate_text(prompt, max_tokens=4096, temperature=0.0))
+                attach_translations(evidence, generate_text(prompt, max_tokens=4096, temperature=0.0))
             except (GenerationError, RuntimeError, ValueError) as exc:
                 logger.warning("News translation unavailable: %s", type(exc).__name__)
 

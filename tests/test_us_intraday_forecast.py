@@ -35,7 +35,7 @@ def _market_data(*, count=520, split=False, code="NVDA"):
             "high": adjusted_high * raw_multiplier,
             "low": adjusted_low * raw_multiplier,
             "close": adjusted_close * raw_multiplier,
-            "adj_close": adjusted_close,
+            "split_ratio": 2.0 if split and index == len(sessions) // 2 else 0.0,
             "volume": 1_000_000 / raw_multiplier,
         })
     last = rows[-1]["session_date"]
@@ -88,7 +88,17 @@ def test_split_adjustment_produces_same_forecast_as_already_adjusted_history():
     assert split["previous_close"] == pytest.approx(adjusted["previous_close"])
     assert split["atr14"] == pytest.approx(adjusted["atr14"])
     assert split["forecasts"] == adjusted["forecasts"]
-    assert any("adjustment" in warning for warning in split["warnings"])
+    assert "split_adjustment_applied" in split["warnings"]
+
+
+def test_dividend_adjusted_close_is_not_misused_as_a_split_factor():
+    baseline = _market_data()
+    dividend_adjusted = _market_data()
+    for index, row in enumerate(dividend_adjusted["series"]["1d"]["rows"]):
+        row["adj_close"] = row["close"] * (0.98 + index / 100_000)
+    assert build_us_intraday_forecast(dividend_adjusted, generated_at="fixed")["forecasts"] == (
+        build_us_intraday_forecast(baseline, generated_at="fixed")["forecasts"]
+    )
 
 
 def test_walk_forward_is_out_of_sample_and_reports_all_fixed_windows_and_baselines():

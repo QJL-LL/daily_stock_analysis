@@ -34,6 +34,7 @@ def _frames():
     daily = pd.DataFrame({
         "Open": close, "High": [n + 2 for n in close], "Low": [n - 2 for n in close],
         "Close": close, "Volume": vols, "Adj Close": [n * 0.98 for n in close],
+        "Stock Splits": [0.0] * len(sessions),
     }, index=sessions)
     intraday_stamps = pd.DatetimeIndex(["2026-12-07 08:00", "2026-12-07 09:30", "2026-12-07 09:35",
                                        "2026-12-07 09:40", "2026-12-07 09:45", "2026-12-07 09:50",
@@ -52,6 +53,7 @@ def test_indicator_fixed_arithmetic_and_wilder_benchmarks():
     assert data["series"]["1d"]["complete_last_year"]
     assert data["daily_indicators_date"] == "2026-12-04"
     assert rows[-1]["close"] != rows[-1]["adj_close"]
+    assert rows[-1]["split_ratio"] == 0.0
     c = rows[-1]["close"]
     for n in (5, 10, 20, 60, 120, 200):
         assert result[f"ma{n}"] == pytest.approx(c - (n - 1) / 2)

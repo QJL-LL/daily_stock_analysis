@@ -53,7 +53,7 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
             end=(end + pd.Timedelta(days=1)).isoformat(),
             interval="1d",
             auto_adjust=False,
-            actions=False,
+            actions=True,
             keepna=True,
             timeout=15,
             raise_errors=True,
@@ -66,7 +66,7 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
     period2 = int(datetime.combine(end + pd.Timedelta(days=1), time(), timezone.utc).timestamp())
     chart_url = (
         f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-        f"?period1={period1}&period2={period2}&interval=1d&events=history&includeAdjustedClose=true"
+        f"?period1={period1}&period2={period2}&interval=1d&events=div%2Csplits&includeAdjustedClose=true"
     )
     try:
         request = Request(chart_url, headers={"User-Agent": "Mozilla/5.0 (compatible; DSA forecast validation)"})
@@ -74,10 +74,24 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
             result = json.loads(response.read())["chart"]["result"][0]
         quote = result["indicators"]["quote"][0]
         adjusted = result["indicators"].get("adjclose", [{}])[0].get("adjclose") or quote["close"]
+        stamps = pd.to_datetime(result["timestamp"], unit="s", utc=True)
+        split_events = result.get("events", {}).get("splits", {})
+        split_by_day = {}
+        for event in split_events.values():
+            denominator = float(event.get("denominator") or 0)
+            numerator = float(event.get("numerator") or 0)
+            if denominator > 0 and numerator > 0:
+                # Yahoo action epochs are keyed to the exchange session date;
+                # converting midnight-like values to New York can shift them
+                # to the previous calendar day. Match daily chart rows in UTC.
+                event_day = pd.to_datetime(event["date"], unit="s", utc=True).date()
+                split_by_day[event_day] = numerator / denominator
         frame = pd.DataFrame({
             "Open": quote["open"], "High": quote["high"], "Low": quote["low"],
             "Close": quote["close"], "Volume": quote["volume"], "Adj Close": adjusted,
-        }, index=pd.to_datetime(result["timestamp"], unit="s", utc=True))
+            "Stock Splits": [split_by_day.get(stamp.date(), 0.0)
+                             for stamp in stamps],
+        }, index=stamps)
         if not frame.empty:
             return frame, "yahoo_finance_chart"
     except Exception:
@@ -93,6 +107,7 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
     if frame.empty:
         raise RuntimeError("No daily history from Yahoo or Stooq")
     frame["Adj Close"] = frame["Close"]
+    frame["Stock Splits"] = 0.0
     return frame, "stooq"
 
 
@@ -109,6 +124,7 @@ def main() -> int:
     next_session = calendar.next_session(pd.Timestamp(end)).date()
     generated_at = datetime.now(timezone.utc).isoformat()
     forecasts = []
+    raw_histories = []
     failures = []
     for raw_symbol in args.symbols:
         symbol = raw_symbol.strip().upper()
@@ -116,6 +132,11 @@ def main() -> int:
             continue
         try:
             daily, source = _download(symbol, end)
+            raw = daily.copy()
+            raw.insert(0, "symbol", symbol)
+            raw.insert(1, "source", source)
+            raw.index.name = "provider_timestamp"
+            raw_histories.append(raw.reset_index())
             phase = {
                 "phase": "premarket",
                 "market_local_time": datetime.combine(next_session, time(8), ZoneInfo("America/New_York")).isoformat(),
@@ -167,6 +188,10 @@ def main() -> int:
         str(args.output),
         [SimpleNamespace(us_price_forecast=forecast) for forecast in forecasts],
     )
+    if raw_histories:
+        pd.concat(raw_histories, ignore_index=True).to_csv(
+            args.output.with_suffix(".raw_ohlcv.csv"), index=False,
+        )
     print(args.output)
     print(f"completed={len(forecasts)} failed={len(failures)}")
     return 0 if forecasts and not failures else 1

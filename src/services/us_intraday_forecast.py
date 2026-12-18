@@ -64,7 +64,11 @@ def _rmse(values: Sequence[float]) -> Optional[float]:
 
 
 def _prepare_daily_rows(rows: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Return split-adjusted, unique, ordered daily bars and audit warnings."""
+    """Return split-adjusted, unique, ordered daily bars and audit warnings.
+
+    Only explicit provider split events are used. ``Adj Close`` is deliberately
+    ignored because Yahoo includes dividend adjustments in that series.
+    """
     prepared: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
     for raw in rows or ():
@@ -74,7 +78,7 @@ def _prepare_daily_rows(rows: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[st
         except ValueError:
             warnings.append("invalid_session_dates_filtered")
             continue
-        values = {key: _finite(raw.get(key)) for key in ("open", "high", "low", "close", "volume", "adj_close")}
+        values = {key: _finite(raw.get(key)) for key in ("open", "high", "low", "close", "volume")}
         if not session or any(values[key] is None for key in ("open", "high", "low", "close", "volume")):
             warnings.append("invalid_daily_rows_filtered")
             continue
@@ -87,26 +91,34 @@ def _prepare_daily_rows(rows: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[st
         if values["volume"] < 0:
             warnings.append("invalid_volume_rows_filtered")
             continue
-        adjusted_close = values["adj_close"]
-        factor = adjusted_close / values["close"] if adjusted_close is not None and adjusted_close > 0 else 1.0
-        if not math.isfinite(factor) or factor <= 0:
-            warnings.append("invalid_adjustment_factor_filtered")
+        split_ratio = _finite(raw.get("split_ratio")) or 0.0
+        if split_ratio < 0:
+            warnings.append("invalid_split_ratio_filtered")
             continue
         prepared[session] = {
             "session_date": session,
-            "open": values["open"] * factor,
-            "high": values["high"] * factor,
-            "low": values["low"] * factor,
-            "close": values["close"] * factor,
-            "volume": values["volume"] / factor,
-            "adjustment_factor": factor,
+            "open": values["open"],
+            "high": values["high"],
+            "low": values["low"],
+            "close": values["close"],
+            "volume": values["volume"],
+            "split_ratio": split_ratio,
             "raw_close": values["close"],
         }
     ordered = [prepared[key] for key in sorted(prepared)]
     if ordered:
-        if all(abs(row["adjustment_factor"] - 1.0) < 1e-12 for row in ordered):
-            warnings.append("provider_adjustment_factor_unavailable_or_unity")
-        elif any(abs(row["adjustment_factor"] - 1.0) >= 1e-12 for row in ordered):
+        cumulative_split = 1.0
+        for row in reversed(ordered):
+            factor = 1.0 / cumulative_split
+            for key in ("open", "high", "low", "close"):
+                row[key] *= factor
+            row["volume"] /= factor
+            row["adjustment_factor"] = factor
+            if row["split_ratio"] > 0:
+                cumulative_split *= row["split_ratio"]
+        if cumulative_split == 1.0:
+            warnings.append("provider_split_events_unavailable_or_none")
+        else:
             warnings.append("split_adjustment_applied")
     return ordered, list(dict.fromkeys(warnings))
 
@@ -344,7 +356,7 @@ def build_us_intraday_forecast(
         "source": market_data.get("source"),
         "currency": "USD",
         "timezone": market_data.get("timezone") or "America/New_York",
-        "price_basis": "split_adjusted_ohlc_from_adj_close_ratio",
+        "price_basis": "split_adjusted_ohlcv_from_provider_split_events",
         "quote_quality": {
             key: (market_data.get("quote") or {}).get(key)
             for key in ("status", "provider", "reported_delay_minutes", "observed_age_seconds", "provider_timestamp")
@@ -360,7 +372,7 @@ def build_us_intraday_forecast(
         return {**base, "status": "unavailable", "reason": "forecast_session_unverified", "forecasts": {}, "backtests": {}}
     if not rows or market_data.get("daily_indicators_date") != rows[-1]["session_date"]:
         return {**base, "status": "unavailable", "reason": "daily_data_missing_stale_or_not_cut_off", "forecasts": {}, "backtests": {}}
-    if "provider_adjustment_factor_unavailable_or_unity" in warnings and any(
+    if "provider_split_events_unavailable_or_none" in warnings and any(
         abs(math.log(rows[index]["close"] / rows[index - 1]["close"])) > math.log(1.8)
         for index in range(1, len(rows))
     ):

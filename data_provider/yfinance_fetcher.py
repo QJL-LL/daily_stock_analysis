@@ -597,7 +597,9 @@ class YfinanceFetcher(BaseFetcher):
 
         options = {
             "interval": interval, "prepost": interval != "1d", "auto_adjust": False,
-            "actions": False, "keepna": True, "timeout": 6, "raise_errors": True,
+            # Daily split events are required to put historical OHLC on one
+            # share basis. Adj Close also embeds dividend adjustments.
+            "actions": interval == "1d", "keepna": True, "timeout": 6, "raise_errors": True,
         }
         if interval == "1d":
             if end is None:

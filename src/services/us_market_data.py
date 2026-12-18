@@ -55,7 +55,9 @@ def _normalize(frame, interval, now, end, calendar, sessions):
             row = {"session_date": day.isoformat(), "market_phase": "regular",
                    "timestamp": None, "bar_end": None, "atr14": None, "gap_pct": None, "adj_close": _number(pd.to_numeric(
                        values.get("Adj Close"), errors="coerce",
-                   )), **data}
+                   )), "split_ratio": _number(pd.to_numeric(
+                       values.get("Stock Splits"), errors="coerce",
+                   )) or 0.0, **data}
             key = day
         else:
             if instant.tzinfo is None:
@@ -252,7 +254,7 @@ def save_market_sidecars(path, results):
 
     def emit_csv(file):
         columns = ("code", "source", "currency", "interval", "market_phase", "session_date",
-                   "timestamp", "bar_end", *OHLCV, "adj_close", "atr14", "gap_pct")
+                   "timestamp", "bar_end", *OHLCV, "adj_close", "split_ratio", "atr14", "gap_pct")
         writer = csv.DictWriter(file, fieldnames=columns)
         writer.writeheader()
         for record in records:

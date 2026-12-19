@@ -280,3 +280,6 @@ def test_pipeline_attaches_forecast_and_moves_postmarket_or_holiday_to_next_sess
     assert result.us_price_forecast["forecast_date"] == "2026-12-21"
     assert result.us_price_forecast["status"] == "available"
     assert result.us_price_forecast["quote_quality"]["status"] == "fallback"
+    assert result.us_trade_analysis["status"] == "unavailable"
+    assert result.us_trade_analysis["reason"] == "required_technical_indicators_missing"
+    assert result.us_trade_analysis["strategy_backtest"]["execution_enabled"] is False

@@ -76,6 +76,11 @@ from src.services.news_report import build_news_report, save_news_sidecar
 from src.services.news_quality import assess_news_claims, attach_translations, news_prompt, parse_timestamp, translation_prompt
 from src.services.us_market_data import collect_us_market_data, save_market_sidecars
 from src.services.us_intraday_forecast import build_us_intraday_forecast, save_forecast_sidecars
+from src.services.us_trade_assistant import (
+    build_us_trade_analysis,
+    build_us_trade_backtest,
+    save_trade_sidecars,
+)
 from src.services.us_report_quality import (
     apply_us_report_quality, assess_us_quote, enforce_us_public_decision, project_us_quant,
 )
@@ -1326,7 +1331,10 @@ class StockAnalysisPipeline:
                 validate_sniper_price_sanity(result, sniper_context)
                 if us_news_report is not None:
                     self._attach_news_report(result, us_news_report)
-                    self._apply_us_report_checks(result, enhanced_context, market_phase_context_dict, us_market_data)
+                    self._apply_us_report_checks(
+                        result, enhanced_context, market_phase_context_dict, us_market_data,
+                        portfolio_context=portfolio_context,
+                    )
 
             if result:
                 self._append_daily_data_source(result, context, analysis_target)
@@ -2430,7 +2438,10 @@ class StockAnalysisPipeline:
                     )
                 result.news_evidence_present = bool(us_news_report["latest_news_event_count"])
                 self._attach_news_report(result, us_news_report)
-                self._apply_us_report_checks(result, initial_context, market_phase_context or {}, us_market_data)
+                self._apply_us_report_checks(
+                    result, initial_context, market_phase_context or {}, us_market_data,
+                    portfolio_context=portfolio_context,
+                )
             reused_items = 0
             if matching_news_responses:
                 try:
@@ -5105,7 +5116,9 @@ class StockAnalysisPipeline:
         )
 
     @staticmethod
-    def _apply_us_report_checks(result, context, phase_context, market_data=None) -> None:
+    def _apply_us_report_checks(
+        result, context, phase_context, market_data=None, *, portfolio_context=None,
+    ) -> None:
         quality = context["us_quote_quality"]
         signals = {
             **(context.get("today") or {}),
@@ -5141,6 +5154,14 @@ class StockAnalysisPipeline:
             quality.setdefault("trade_level_warnings", []).append("daily_indicators_unavailable")
         enforce_us_public_decision(result, quality, result.news_evidence)
         result.news_evidence["market_data_quality"] = quality
+        if market_data is not None and result.us_price_forecast is not None:
+            result.us_trade_analysis = build_us_trade_analysis(
+                market_data,
+                result.us_price_forecast,
+                result.news_evidence,
+                portfolio_context=portfolio_context,
+            )
+            result.us_trade_analysis["strategy_backtest"] = build_us_trade_backtest(market_data)
 
     @staticmethod
     def _save_news_sidecar(filepath: str, results: List[AnalysisResult]) -> None:
@@ -5156,6 +5177,10 @@ class StockAnalysisPipeline:
             save_forecast_sidecars(filepath, results)
         except OSError as exc:
             logger.error("Failed to save US forecast sidecars: %s", exc)
+        try:
+            save_trade_sidecars(filepath, results)
+        except OSError as exc:
+            logger.error("Failed to save US trade-analysis sidecars: %s", exc)
 
     def _save_local_report(
         self,

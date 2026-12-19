@@ -1,8 +1,16 @@
+import csv
+import json
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
-from src.services.us_trade_assistant import build_us_trade_analysis, build_us_trade_backtest
+from src.services.us_trade_assistant import (
+    build_us_trade_analysis,
+    build_us_trade_backtest,
+    save_trade_sidecars,
+    trade_report_lines,
+)
 from tests.test_us_intraday_forecast import _market_data
 from src.services.us_intraday_forecast import build_us_intraday_forecast
 
@@ -165,3 +173,30 @@ def test_trade_backtest_fails_closed_for_bad_basis_and_invalid_assumptions():
     market, _, _ = _inputs()
     result = build_us_trade_backtest(market, assumptions={"max_volume_participation": 0})
     assert result["reason"] == "invalid_backtest_assumptions"
+
+
+def test_trade_report_and_structured_sidecars(tmp_path):
+    market, forecast, news = _inputs()
+    analysis = build_us_trade_analysis(
+        market, forecast, news,
+        portfolio_context={"available_cash": 10_000, "risk_budget": 200},
+        generated_at="fixed",
+    )
+    analysis["strategy_backtest"] = build_us_trade_backtest(market)
+    report = tmp_path / "report.md"
+    report.write_text("# report", encoding="utf-8")
+    save_trade_sidecars(str(report), [SimpleNamespace(us_trade_analysis=analysis)])
+
+    payload = json.loads((tmp_path / "report.trade.json").read_text(encoding="utf-8"))
+    assert payload["stocks"][0]["code"] == market["code"]
+    assert "rows" not in payload["stocks"][0]["strategy_backtest"]
+    with (tmp_path / "report.trade_backtest.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows and {row["horizon"] for row in rows} >= {"short"}
+    assert all(row["training_end"] < row["signal_date"] for row in rows)
+
+    chinese = "\n".join(trade_report_lines(analysis, "zh"))
+    english = "\n".join(trade_report_lines(analysis, "en"))
+    assert "美股买卖辅助分析" in chinese and "样本外交易策略回测" in chinese
+    assert "US trade decision support" in english and "Execution / broker integration" in english
+    assert "False / False" in english

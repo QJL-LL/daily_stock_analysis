@@ -7,8 +7,11 @@ or strengthen a trade signal.
 
 from __future__ import annotations
 
+import csv
+import json
 import math
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import pandas as pd
@@ -18,6 +21,7 @@ from src.services.us_intraday_forecast import (
     _distribution,
     _prepare_daily_rows,
     _samples,
+    _write_atomic,
 )
 from src.services.us_quant import _indicators
 
@@ -590,3 +594,125 @@ def build_us_trade_backtest(
             "results_are_research_outputs_not_execution_evidence",
         ],
     }
+
+
+def save_trade_sidecars(markdown_path: str, results: Sequence[Any]) -> None:
+    analyses = [getattr(result, "us_trade_analysis", None) for result in results]
+    analyses = [item for item in analyses if isinstance(item, Mapping)]
+    if not analyses:
+        return
+    path = Path(markdown_path)
+
+    def without_rows(item: Mapping[str, Any]) -> Dict[str, Any]:
+        payload = dict(item)
+        backtest = payload.get("strategy_backtest")
+        if isinstance(backtest, Mapping):
+            payload["strategy_backtest"] = {key: value for key, value in backtest.items() if key != "rows"}
+        return payload
+
+    _write_atomic(path.with_suffix(".trade.json"), lambda stream: json.dump(
+        {"schema_version": 1, "stocks": [without_rows(item) for item in analyses]},
+        stream, ensure_ascii=False, indent=2, allow_nan=False,
+    ))
+    rows = [
+        {"code": item.get("code"), **row}
+        for item in analyses
+        for row in ((item.get("strategy_backtest") or {}).get("rows") or ())
+    ]
+    if not rows:
+        return
+
+    def emit_csv(stream) -> None:
+        fieldnames = list(dict.fromkeys(key for row in rows for key in row))
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _write_atomic(path.with_suffix(".trade_backtest.csv"), emit_csv)
+
+
+def trade_report_lines(analysis: Optional[Mapping[str, Any]], language: str = "zh") -> List[str]:
+    if not analysis:
+        return []
+    english = language == "en"
+    lines = ["", f"## {'US trade decision support (deterministic, USD)' if english else '美股买卖辅助分析（确定性规则，USD）'}", ""]
+    lines.append(
+        f"- {'Symbol / forecast date' if english else '股票代码 / 预测交易日'} · "
+        f"{analysis.get('code')} / {analysis.get('forecast_date') or 'N/A'}"
+    )
+    lines.append(
+        f"- {'Execution / broker integration' if english else '交易执行 / 券商连接'} · "
+        f"{analysis.get('execution_enabled', False)} / {analysis.get('broker_integration', False)}"
+    )
+    if analysis.get("status") != "available":
+        lines.append(f"- {'Signal unavailable' if english else '信号不可用'} · {analysis.get('reason')}")
+    else:
+        gate = analysis.get("news_gate") or {}
+        lines.append(
+            f"- {'News gate' if english else '新闻门禁'} · "
+            f"{gate.get('actionability')} / {gate.get('reason') or 'N/A'}"
+        )
+        lines.extend((
+            "",
+            "| Horizon | Window | Signal | Entry zone | Stop | Take-profit zone | R/R | Max holding |",
+            "|---|---:|---|---|---:|---|---:|---:|",
+        ))
+        for name in ("short", "swing", "long"):
+            item = (analysis.get("horizons") or {}).get(name, {})
+            if item.get("status") != "available":
+                lines.append(f"| {name} | {item.get('window', 'N/A')} | unavailable | {item.get('reason')} | N/A | N/A | N/A | N/A |")
+                continue
+            entry, target = item["entry_zone"], item["take_profit_zone"]
+            lines.append(
+                f"| {name} | {item['window']} | {item['signal']} | "
+                f"[{entry[0]:.4f}, {entry[1]:.4f}] | {item['stop_reference']:.4f} | "
+                f"[{target[0]:.4f}, {target[1]:.4f}] | {item['reward_risk_ratio']:.2f} | "
+                f"{item['max_holding_sessions']} |"
+            )
+        lines.extend(("", f"### {'Position context and invalidation' if english else '持仓与失效条件'}", ""))
+        for name, item in (analysis.get("horizons") or {}).items():
+            if item.get("status") != "available":
+                continue
+            sizing = item.get("position_sizing") or {}
+            lines.append(
+                f"- {name} · {'additional quantity' if english else '参考新增数量'} "
+                f"{sizing.get('recommended_additional_quantity', 'N/A')} · "
+                f"{'conditions' if english else '条件'}: {', '.join(item.get('invalidation_conditions') or ())}"
+            )
+    backtest = analysis.get("strategy_backtest") or {}
+    lines.extend(("", f"### {'Out-of-sample strategy backtest' if english else '样本外交易策略回测'}", ""))
+    lines.extend((
+        "| Horizon | Window | Trades / unfilled | Win rate | Net return | Max drawdown | Profit factor | Avg P/L | Buy & hold | Cash |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ))
+    for name in ("short", "swing", "long"):
+        item = (backtest.get("horizons") or {}).get(name, {})
+        if item.get("status") != "available":
+            lines.append(f"| {name} | {item.get('window', 'N/A')} | {item.get('trade_count', 0)} / {item.get('unfilled_count', 0)} | N/A | N/A | N/A | N/A | N/A | N/A | 0.00% |")
+            continue
+        baseline = item.get("baselines") or {}
+        values = {
+            "win": item["win_rate"], "net": item["net_return_pct"], "drawdown": item["max_drawdown_pct"],
+            "profit": item.get("profit_factor"), "ratio": item.get("average_profit_loss_ratio"),
+            "hold": baseline.get("buy_and_hold_net_return_pct"),
+        }
+        profit_text = f"{values['profit']:.3f}" if values["profit"] is not None else "N/A"
+        ratio_text = f"{values['ratio']:.3f}" if values["ratio"] is not None else "N/A"
+        lines.append(
+            f"| {name} | {item['window']} | {item['trade_count']} / {item['unfilled_count']} | "
+            f"{values['win']:.1%} | {values['net']:.2f}% | {values['drawdown']:.2f}% | "
+            f"{profit_text} | {ratio_text} | "
+            f"{values['hold']:.2f}% | 0.00% |"
+        )
+    assumptions = backtest.get("horizons", {}).get("short", {}).get("assumptions") or {}
+    if assumptions:
+        lines.append(
+            f"- {'Cost/fill assumptions' if english else '成本与成交假设'} · "
+            f"commission {assumptions.get('commission_bps_per_side')} bps/side; "
+            f"slippage {assumptions.get('slippage_bps_per_side')} bps/side; "
+            f"volume participation <= {assumptions.get('max_volume_participation', 0):.1%}"
+        )
+    lines.append(
+        "- Decision support only; conditional levels are not orders, guarantees, or personalized investment advice."
+    )
+    return lines

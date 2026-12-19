@@ -2238,6 +2238,7 @@ class AnalysisResult:
     news_evidence: Optional[Dict[str, Any]] = None
     us_market_data: Optional[Dict[str, Any]] = None  # Raw bars are saved in report sidecars.
     us_price_forecast: Optional[Dict[str, Any]] = None  # Deterministic forecast; persisted in sidecars.
+    us_trade_analysis: Optional[Dict[str, Any]] = None  # Conditional V1.4 decision support and backtest.
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""

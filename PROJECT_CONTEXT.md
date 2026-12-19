@@ -9,3 +9,7 @@ V1.1 聚焦新闻证据。搜索结果的原标题、来源、可用发布日期
 V1.2.1 修复了 Agent 新闻复用、预取上下文、分歧说明、新闻相关性和搜索超时边界，基准提交为 `1ca395ce`。
 
 V1.3 在既有 Yahoo/XNYS 免费行情链路上增加独立的美股日内高低价经验分布与 rolling walk-forward 回测。固定窗口为 60、120、252 个交易日；预测使用前收盘、因拆股调整后的 OHLC 和前一日可用 ATR14。结果写入 Markdown、`.forecast.json` 与 `.forecast_backtest.csv`。无足够样本、日线过期、疑似未调整公司行动或 ATR 不可用时不输出价格和概率。盘前条件模型在缺少对应历史时点快照时保持禁用。该模块不接收 LLM 生成的数字，不执行交易，也不增加推送渠道。
+
+V1.3.1 在提交 `febc0a7d` 修复 Yahoo 已拆股调整 OHLCV 的重复复权风险，Linux CI 验证 HEAD 为 `784f7f42`。V1.4 以此为基准开发。
+
+V1.4 模块 1 已建立独立的确定性交易辅助核心：复用已审计行情、技术指标和 V1.3.1 预测，按 60/120/252 日固定窗口输出短线、波段、长期条件计划。现有 `portfolio_context` 可提供 `avg_cost`/`cost_basis`、`quantity`、`available_cash`、`risk_budget`/`risk_budget_amount`、`risk_budget_pct`；不新增环境变量。新闻证据缺失、搜索不可用或存在尚未核验的近期直接新闻时，系统只允许 withheld/watch，不将新闻当作确定性方向依据。

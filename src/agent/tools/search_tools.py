@@ -9,12 +9,26 @@ Tools:
 
 import logging
 
+from data_provider.us_index_mapping import is_us_stock_code
 from src.agent.news_evidence import record_news_evidence, record_news_response
 from src.agent.tools.execution import get_tool_stock_identity, is_tool_cancellation_requested
 from src.agent.tools.registry import ToolParameter, ToolDefinition, ToolPolicy
 from src.core.stock_execution_context import is_current_stock_cancelled
+from src.services.news_quality import eligible_articles, news_prompt
+from src.services.news_report import build_news_report
 
 logger = logging.getLogger(__name__)
+
+
+def _us_agent_evidence(responses):
+    from src.search_service import SearchService
+
+    report = build_news_report(responses, search_available=True, title_key=SearchService._dedup_title_key)
+    records = [
+        {**article["source_record"], "evidence_id": article["evidence_id"], "provenance": article["provenance"]}
+        for article in eligible_articles(report)
+    ]
+    return report, records
 
 
 def _stock_run_cancelled() -> bool:
@@ -169,7 +183,6 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         record_news_evidence(0)
         return {"error": "Stock analysis timed out while persisting news"}
 
-    record_news_evidence(len(response.results))
     record_news_response(
         "latest_news",
         response,
@@ -177,6 +190,12 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         query_code=query_code,
         asset_type=asset_type,
     )
+    if asset_type != "index" and is_us_stock_code(canonical_code):
+        report, records = _us_agent_evidence((("latest_news", response),))
+        record_news_evidence(report["latest_news_event_count"])
+        return {"query": response.query, "provider": response.provider, "success": True,
+                "results_count": len(records), "results": records, "report": news_prompt(report)}
+    record_news_evidence(len(response.results))
 
     return {
         "query": response.query,
@@ -251,7 +270,8 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
         return {"error": "Comprehensive intel search returned no results"}
 
     # Format into readable report
-    report = service.format_intel_report(intel_results, query_name)
+    is_us = asset_type != "index" and is_us_stock_code(canonical_code)
+    report = None if is_us else service.format_intel_report(intel_results, query_name)
 
     # 本次真正交给 Agent 的证据条数，按维度累计后在工具完成且未取消时一次性提交。
     evidence_count = 0
@@ -292,7 +312,6 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
         record_news_evidence(0)
         return {"error": "Stock analysis timed out while searching intelligence"}
 
-    record_news_evidence(evidence_count)
     for dim_name, response in captured_for_commit:
         record_news_response(
             dim_name,
@@ -301,6 +320,11 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
             query_code=query_code,
             asset_type=asset_type,
         )
+    if is_us:
+        evidence, records = _us_agent_evidence(captured_for_commit)
+        record_news_evidence(evidence["latest_news_event_count"])
+        return {"report": news_prompt(evidence), "results_count": len(records), "results": records}
+    record_news_evidence(evidence_count)
 
     return {
         "report": report,

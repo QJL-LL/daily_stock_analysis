@@ -399,6 +399,8 @@ def _strategy_window(
     equity = starting_cash
     equity_curve = [equity]
     records: List[Dict[str, Any]] = []
+    evaluation_count = 0
+    rule_rejected_count = 0
     first_evaluation_index: Optional[int] = None
     index = 1
     while index < len(rows):
@@ -424,12 +426,14 @@ def _strategy_window(
         if technical.get("status") != "available" or levels.get("status") != "available":
             index += 1
             continue
+        evaluation_count += 1
         common.update({
             "entry_low": levels["entry_low"], "entry_high": levels["entry_high"],
             "stop_reference": levels["stop"], "target_reference": levels["target_low"],
             "reward_risk_ratio": levels["reward_risk_ratio"], "technical_score": technical["score"],
         })
         if technical["score"] < 3 or levels["reward_risk_ratio"] < levels["minimum_reward_risk"]:
+            rule_rejected_count += 1
             index += 1
             continue
         day = rows[index]
@@ -510,11 +514,15 @@ def _strategy_window(
         buy_hold_return = ((sell_price * (1 - commission)) / (buy_price * (1 + commission)) - 1) * 100
     summary = {
         "status": "available" if filled else "unavailable",
-        "reason": None if filled else "no_filled_out_of_sample_trades",
+        "reason": None if filled else (
+            "no_qualifying_out_of_sample_signals" if not records else "no_filled_out_of_sample_trades"
+        ),
         "method": "rolling_walk_forward_non_overlapping_long_only",
         "window": window,
         "horizon": name,
-        "evaluated_signal_count": len(records),
+        "walk_forward_evaluation_count": evaluation_count,
+        "rule_rejected_count": rule_rejected_count,
+        "qualifying_signal_count": len(records),
         "trade_count": len(filled),
         "unfilled_count": len(records) - len(filled),
         "win_rate": len(wins) / len(filled) if filled else None,

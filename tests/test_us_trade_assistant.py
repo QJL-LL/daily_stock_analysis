@@ -128,6 +128,9 @@ def test_trade_backtest_is_walk_forward_and_reports_costs_fills_and_baselines():
     assert result["status"] == "available"
     assert short["trade_count"] > 0
     assert short["unfilled_count"] > 0
+    assert short["walk_forward_evaluation_count"] > short["qualifying_signal_count"]
+    assert short["qualifying_signal_count"] == short["trade_count"] + short["unfilled_count"]
+    assert short["rule_rejected_count"] > 0
     assert short["leakage_check_passed"] is True
     assert 0 <= short["win_rate"] <= 1
     assert short["max_drawdown_pct"] >= 0

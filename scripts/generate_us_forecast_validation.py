@@ -1,4 +1,4 @@
-"""Generate a real-data V1.3 forecast/backtest validation report.
+"""Generate real-data V1.3 forecast and V1.4 trade validation artifacts.
 
 This utility is intentionally read-only with respect to market providers.  It
 uses the existing free Yahoo/yfinance dependency and writes only local report
@@ -32,6 +32,12 @@ from src.services.us_intraday_forecast import (  # noqa: E402
     save_forecast_sidecars,
 )
 from src.services.us_market_data import collect_us_market_data  # noqa: E402
+from src.services.us_trade_assistant import (  # noqa: E402
+    build_us_trade_analysis,
+    build_us_trade_backtest,
+    save_trade_sidecars,
+    trade_report_lines,
+)
 
 
 def _completed_session(calendar, requested: date | None) -> date:
@@ -125,14 +131,20 @@ def main() -> int:
     parser.add_argument("symbols", nargs="*", default=["NVDA", "TSLA", "AAPL"])
     parser.add_argument("--end", type=date.fromisoformat, help="Last completed XNYS session (YYYY-MM-DD)")
     parser.add_argument("--target-price", type=float, action="append", help="Custom touch target; repeatable")
-    parser.add_argument("--output", type=Path, default=ROOT / "reports" / "v1_3_forecast_validation.md")
+    parser.add_argument("--input-raw", type=Path, help="Reuse a prior combined .raw_ohlcv.csv without downloading")
+    parser.add_argument("--output", type=Path, default=ROOT / "reports" / "v1_4_trade_validation.md")
     args = parser.parse_args()
 
     calendar = exchange_calendars.get_calendar("XNYS")
+    cached = pd.read_csv(args.input_raw, parse_dates=["provider_timestamp"]) if args.input_raw else None
     end = _completed_session(calendar, args.end)
+    if cached is not None and args.end is None:
+        symbol_maxima = cached.groupby(cached["symbol"].str.upper())["provider_timestamp"].max()
+        end = min(stamp.date() for stamp in symbol_maxima)
     next_session = calendar.next_session(pd.Timestamp(end)).date()
     generated_at = datetime.now(timezone.utc).isoformat()
     forecasts = []
+    trade_analyses = []
     raw_histories = []
     failures = []
     for raw_symbol in args.symbols:
@@ -140,7 +152,17 @@ def main() -> int:
         if not symbol:
             continue
         try:
-            daily, source = _download(symbol, end)
+            if cached is not None:
+                selected = cached.loc[cached["symbol"].str.upper() == symbol].copy()
+                if selected.empty:
+                    raise RuntimeError("Symbol is absent from input raw history")
+                source = str(selected["source"].iloc[0])
+                daily = selected.drop(columns=["symbol", "source"]).set_index("provider_timestamp")
+                daily = daily.loc[pd.to_datetime(daily.index).date <= end]
+                daily.attrs["price_adjustment"] = "split_adjusted"
+                daily.attrs["volume_adjustment"] = "split_adjusted"
+            else:
+                daily, source = _download(symbol, end)
             raw = daily.copy()
             raw.insert(0, "symbol", symbol)
             raw.insert(1, "source", source)
@@ -174,21 +196,36 @@ def main() -> int:
                 target_prices=args.target_price,
             )
             forecasts.append(forecast)
+            trade_analysis = build_us_trade_analysis(
+                market_data,
+                forecast,
+                {
+                    "status": "search_unavailable",
+                    "verification_status": "not_independently_verified",
+                    "latest_news_event_count": 0,
+                    "articles": [],
+                },
+                generated_at=generated_at,
+            )
+            trade_analysis["strategy_backtest"] = build_us_trade_backtest(market_data)
+            trade_analyses.append(trade_analysis)
         except Exception as exc:  # validation utility: continue other symbols
             detail = " ".join(str(exc).split())[:200]
             failures.append(f"{symbol}: {type(exc).__name__}: {detail}")
 
     lines = [
-        "# V1.3 real historical forecast validation",
+        "# V1.4 real historical trade-assistance validation",
         "",
         f"- Generated at (UTC): {generated_at}",
         f"- Last completed XNYS session: {end.isoformat()}",
         f"- Forecast session: {next_session.isoformat()}",
         "- Source: Yahoo Finance via yfinance or same-source chart fallback (free, no key)",
         "- These are real historical-bar backtests, not simulated fixtures and not investment advice.",
+        "- Point-in-time historical news was unavailable; live signals are withheld and news is excluded from strategy backtests.",
     ]
-    for forecast in forecasts:
+    for forecast, trade_analysis in zip(forecasts, trade_analyses):
         lines.extend(forecast_report_lines(forecast, "en"))
+        lines.extend(trade_report_lines(trade_analysis, "en"))
     if failures:
         lines.extend(("", "## Download failures", *(f"- {failure}" for failure in failures)))
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -196,6 +233,10 @@ def main() -> int:
     save_forecast_sidecars(
         str(args.output),
         [SimpleNamespace(us_price_forecast=forecast) for forecast in forecasts],
+    )
+    save_trade_sidecars(
+        str(args.output),
+        [SimpleNamespace(us_trade_analysis=analysis) for analysis in trade_analyses],
     )
     if raw_histories:
         pd.concat(raw_histories, ignore_index=True).to_csv(

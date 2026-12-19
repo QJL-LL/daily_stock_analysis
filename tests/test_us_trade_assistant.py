@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from src.services.us_trade_assistant import build_us_trade_analysis
+from src.services.us_trade_assistant import build_us_trade_analysis, build_us_trade_backtest
 from tests.test_us_intraday_forecast import _market_data
 from src.services.us_intraday_forecast import build_us_intraday_forecast
 
@@ -111,3 +111,57 @@ def test_position_sizing_requires_explicit_cash_and_risk_budget_and_rejects_bad_
     )
     assert "risk_budget_pct_must_be_between_zero_and_one" in invalid["portfolio_inputs"]["warnings"]
     assert invalid["horizons"]["short"]["position_sizing"]["status"] == "unavailable"
+
+
+def test_trade_backtest_is_walk_forward_and_reports_costs_fills_and_baselines():
+    market, _, _ = _inputs()
+    result = build_us_trade_backtest(market)
+    short = result["horizons"]["short"]
+    assert result["status"] == "available"
+    assert short["trade_count"] > 0
+    assert short["unfilled_count"] > 0
+    assert short["leakage_check_passed"] is True
+    assert 0 <= short["win_rate"] <= 1
+    assert short["max_drawdown_pct"] >= 0
+    assert short["baselines"]["cash_return_pct"] == 0
+    assert short["baselines"]["buy_and_hold_net_return_pct"] is not None
+    assert all(row["training_end"] < row["signal_date"] for row in result["rows"])
+    assert any(row["exit_reason"] == "gap_above_entry_zone" for row in result["rows"])
+    filled = [row for row in result["rows"] if row["fill_status"] == "filled"]
+    assert all(row["commission_cost"] > 0 for row in filled)
+
+
+def test_transaction_costs_reduce_strategy_result_without_changing_historical_inputs():
+    market, _, _ = _inputs()
+    no_cost = build_us_trade_backtest(
+        market, assumptions={"commission_bps_per_side": 0, "slippage_bps_per_side": 0}
+    )
+    with_cost = build_us_trade_backtest(market)
+    assert with_cost["horizons"]["short"]["net_return_pct"] < no_cost["horizons"]["short"]["net_return_pct"]
+    assert with_cost["horizons"]["short"]["trade_count"] == no_cost["horizons"]["short"]["trade_count"]
+
+
+def test_same_bar_stop_and_target_uses_conservative_stop_ordering():
+    market, _, _ = _inputs()
+    baseline = build_us_trade_backtest(market)
+    first = next(row for row in baseline["rows"] if row["fill_status"] == "filled")
+    changed = deepcopy(market)
+    bar = next(row for row in changed["series"]["1d"]["rows"] if row["session_date"] == first["entry_date"])
+    bar["low"] = min(bar["low"], first["stop_reference"] * 0.99)
+    bar["high"] = max(bar["high"], first["target_reference"] * 1.01)
+    result = build_us_trade_backtest(changed)
+    observation = next(
+        row for row in result["rows"]
+        if row.get("entry_date") == first["entry_date"] and row["horizon"] == first["horizon"]
+    )
+    assert observation["exit_reason"] == "stop_before_target_when_intraday_sequence_unknown"
+    assert observation["net_pnl"] < 0
+
+
+def test_trade_backtest_fails_closed_for_bad_basis_and_invalid_assumptions():
+    market, _, _ = _inputs()
+    market["price_basis"] = "unknown"
+    assert build_us_trade_backtest(market)["reason"] == "market_adjustment_basis_unreliable"
+    market, _, _ = _inputs()
+    result = build_us_trade_backtest(market, assumptions={"max_volume_participation": 0})
+    assert result["reason"] == "invalid_backtest_assumptions"

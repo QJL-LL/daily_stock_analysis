@@ -9,7 +9,17 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import pandas as pd
+
+from src.services.us_intraday_forecast import (
+    _causal_atr14,
+    _distribution,
+    _prepare_daily_rows,
+    _samples,
+)
+from src.services.us_quant import _indicators
 
 
 MODEL_VERSION = "us_trade_assistant_v1_4"
@@ -17,6 +27,14 @@ HORIZONS = {
     "short": {"window": 60, "minimum_reward_risk": 1.5, "max_holding_sessions": 3},
     "swing": {"window": 120, "minimum_reward_risk": 2.0, "max_holding_sessions": 20},
     "long": {"window": 252, "minimum_reward_risk": 2.5, "max_holding_sessions": 126},
+}
+BACKTEST_ASSUMPTIONS = {
+    "starting_cash": 100_000.0,
+    "risk_budget_pct": 0.01,
+    "max_position_pct": 0.25,
+    "commission_bps_per_side": 5.0,
+    "slippage_bps_per_side": 5.0,
+    "max_volume_participation": 0.01,
 }
 
 
@@ -153,29 +171,18 @@ def _position_plan(inputs: Mapping[str, Any], entry_price: float, stop_price: fl
     return result
 
 
-def _horizon_plan(
-    name: str,
+def _reference_levels(
     profile: Mapping[str, Any],
-    forecast: Mapping[str, Any],
+    distribution: Mapping[str, Any],
+    baseline: float,
+    atr: float,
     indicators: Mapping[str, Any],
-    technical: Mapping[str, Any],
-    news: Mapping[str, Any],
-    portfolio: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    window = int(profile["window"])
-    distribution = (forecast.get("forecasts") or {}).get(str(window)) or {}
-    if distribution.get("status") != "available":
-        return {
-            "status": "unavailable", "horizon": name, "window": window,
-            "reason": distribution.get("reason") or "forecast_window_unavailable",
-        }
-    baseline = float(forecast["previous_close"])
-    atr = float(forecast["atr14"])
+    """Derive the same auditable price levels for live plans and backtests."""
     low = distribution["low"]["quantiles"]
     high = distribution["high"]["quantiles"]
     support = _finite(indicators.get("support"))
     resistance = _finite(indicators.get("resistance"))
-
     lower_candidates = [float(low["p25"])]
     if support is not None and support < baseline:
         lower_candidates.append(support)
@@ -194,9 +201,47 @@ def _horizon_plan(
     risk = midpoint - stop
     reward = target_low - midpoint
     if not (0 < stop < entry_low <= entry_high < target_low <= target_high and risk > 0):
+        return {"status": "unavailable", "reason": "invalid_level_relationship"}
+    return {
+        "status": "available",
+        "entry_low": entry_low,
+        "entry_high": entry_high,
+        "midpoint": midpoint,
+        "stop": stop,
+        "target_low": target_low,
+        "target_high": target_high,
+        "reward_risk_ratio": reward / risk,
+        "minimum_reward_risk": float(profile["minimum_reward_risk"]),
+    }
+
+
+def _horizon_plan(
+    name: str,
+    profile: Mapping[str, Any],
+    forecast: Mapping[str, Any],
+    indicators: Mapping[str, Any],
+    technical: Mapping[str, Any],
+    news: Mapping[str, Any],
+    portfolio: Mapping[str, Any],
+) -> Dict[str, Any]:
+    window = int(profile["window"])
+    distribution = (forecast.get("forecasts") or {}).get(str(window)) or {}
+    if distribution.get("status") != "available":
+        return {
+            "status": "unavailable", "horizon": name, "window": window,
+            "reason": distribution.get("reason") or "forecast_window_unavailable",
+        }
+    baseline = float(forecast["previous_close"])
+    atr = float(forecast["atr14"])
+    levels = _reference_levels(profile, distribution, baseline, atr, indicators)
+    if levels["status"] != "available":
         return {"status": "unavailable", "horizon": name, "window": window, "reason": "invalid_level_relationship"}
-    reward_risk = reward / risk
-    minimum_rr = float(profile["minimum_reward_risk"])
+    entry_low, entry_high = levels["entry_low"], levels["entry_high"]
+    stop = levels["stop"]
+    target_low, target_high = levels["target_low"], levels["target_high"]
+    midpoint = levels["midpoint"]
+    reward_risk = levels["reward_risk_ratio"]
+    minimum_rr = levels["minimum_reward_risk"]
     technical_score = float(technical["score"])
     if news["actionability"] == "withheld":
         signal, actionability = "withheld", "withheld"
@@ -302,4 +347,246 @@ def build_us_trade_analysis(
         "portfolio_inputs": portfolio,
         "horizons": horizons,
         "disclaimer": "decision_support_only_not_investment_advice_or_trade_execution",
+    }
+
+
+def _indicator_snapshots(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    frame = pd.DataFrame(rows)
+    computed = _indicators(frame)
+    snapshots: List[Dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        values = {
+            key: _finite(computed.iloc[index].get(key))
+            for key in ("ma20", "ma60", "rsi14", "macd_histogram", "volume_ratio20")
+        }
+        recent = frame.iloc[max(0, index - 19):index + 1]
+        reference = float(row["close"])
+        lows = recent.loc[recent["low"] < reference, "low"]
+        highs = recent.loc[recent["high"] > reference, "high"]
+        values["support"] = float(lows.max()) if len(recent) == 20 and not lows.empty else None
+        values["resistance"] = float(highs.min()) if len(recent) == 20 and not highs.empty else None
+        snapshots.append(values)
+    return snapshots
+
+
+def _max_drawdown(equity_curve: Sequence[float]) -> float:
+    peak = equity_curve[0]
+    drawdown = 0.0
+    for value in equity_curve:
+        peak = max(peak, value)
+        drawdown = max(drawdown, (peak - value) / peak if peak else 0.0)
+    return drawdown
+
+
+def _strategy_window(
+    rows: Sequence[Mapping[str, Any]],
+    atr: Sequence[Optional[float]],
+    sample_rows: Sequence[Mapping[str, Any]],
+    snapshots: Sequence[Mapping[str, Any]],
+    name: str,
+    profile: Mapping[str, Any],
+    assumptions: Mapping[str, float],
+) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    window = int(profile["window"])
+    prior_by_index = {int(item["row_index"]): position for position, item in enumerate(sample_rows)}
+    commission = assumptions["commission_bps_per_side"] / 10_000
+    slippage = assumptions["slippage_bps_per_side"] / 10_000
+    starting_cash = assumptions["starting_cash"]
+    equity = starting_cash
+    equity_curve = [equity]
+    records: List[Dict[str, Any]] = []
+    first_evaluation_index: Optional[int] = None
+    index = 1
+    while index < len(rows):
+        position = prior_by_index.get(index)
+        if position is None or position < window or atr[index - 1] is None:
+            index += 1
+            continue
+        first_evaluation_index = first_evaluation_index or index
+        training = sample_rows[position - window:position]
+        baseline, prior_atr = float(rows[index - 1]["close"]), float(atr[index - 1])
+        distribution = _distribution(training, baseline, prior_atr)
+        technical = _technical_score(snapshots[index - 1], baseline)
+        levels = _reference_levels(profile, distribution, baseline, prior_atr, snapshots[index - 1])
+        common = {
+            "horizon": name,
+            "window": window,
+            "signal_date": rows[index]["session_date"],
+            "training_start": training[0]["session_date"],
+            "training_end": training[-1]["session_date"],
+            "previous_close": baseline,
+            "atr14": prior_atr,
+        }
+        if technical.get("status") != "available" or levels.get("status") != "available":
+            index += 1
+            continue
+        common.update({
+            "entry_low": levels["entry_low"], "entry_high": levels["entry_high"],
+            "stop_reference": levels["stop"], "target_reference": levels["target_low"],
+            "reward_risk_ratio": levels["reward_risk_ratio"], "technical_score": technical["score"],
+        })
+        if technical["score"] < 3 or levels["reward_risk_ratio"] < levels["minimum_reward_risk"]:
+            index += 1
+            continue
+        day = rows[index]
+        if day["open"] < levels["stop"]:
+            records.append({**common, "fill_status": "not_filled", "exit_reason": "gap_below_stop"})
+            index += 1
+            continue
+        if day["open"] > levels["entry_high"]:
+            records.append({**common, "fill_status": "not_filled", "exit_reason": "gap_above_entry_zone"})
+            index += 1
+            continue
+        if day["high"] < levels["entry_low"] or day["low"] > levels["entry_high"]:
+            records.append({**common, "fill_status": "not_filled", "exit_reason": "entry_zone_not_touched"})
+            index += 1
+            continue
+        reference_entry = max(float(day["open"]), levels["entry_low"])
+        entry_price = reference_entry * (1 + slippage)
+        risk_per_share = entry_price - levels["stop"]
+        max_by_risk = math.floor(equity * assumptions["risk_budget_pct"] / risk_per_share) if risk_per_share > 0 else 0
+        max_by_capital = math.floor(equity * assumptions["max_position_pct"] / entry_price)
+        max_by_volume = math.floor(float(day["volume"]) * assumptions["max_volume_participation"])
+        quantity = max(0, min(max_by_risk, max_by_capital, max_by_volume))
+        if quantity <= 0:
+            records.append({**common, "fill_status": "not_filled", "exit_reason": "position_or_volume_limit"})
+            index += 1
+            continue
+        exit_index = min(index + int(profile["max_holding_sessions"]) - 1, len(rows) - 1)
+        reference_exit = float(rows[exit_index]["close"])
+        exit_reason = "maximum_holding_close"
+        for candidate in range(index, exit_index + 1):
+            bar = rows[candidate]
+            if candidate > index and bar["open"] <= levels["stop"]:
+                reference_exit, exit_reason, exit_index = float(bar["open"]), "gap_stop", candidate
+                break
+            if candidate > index and bar["open"] >= levels["target_low"]:
+                reference_exit, exit_reason, exit_index = float(bar["open"]), "gap_target", candidate
+                break
+            stop_hit = float(bar["low"]) <= levels["stop"]
+            target_hit = float(bar["high"]) >= levels["target_low"]
+            if stop_hit:
+                reference_exit = levels["stop"]
+                exit_reason = "stop_before_target_when_intraday_sequence_unknown" if target_hit else "stop"
+                exit_index = candidate
+                break
+            if target_hit:
+                reference_exit, exit_reason, exit_index = levels["target_low"], "target", candidate
+                break
+        exit_price = reference_exit * (1 - slippage)
+        entry_commission = quantity * entry_price * commission
+        exit_commission = quantity * exit_price * commission
+        gross_pnl = quantity * (reference_exit - reference_entry)
+        net_pnl = quantity * (exit_price - entry_price) - entry_commission - exit_commission
+        equity += net_pnl
+        equity_curve.append(equity)
+        records.append({
+            **common,
+            "fill_status": "filled", "quantity": quantity,
+            "entry_date": day["session_date"], "entry_price_before_slippage": reference_entry,
+            "entry_price": entry_price, "exit_date": rows[exit_index]["session_date"],
+            "exit_price_before_slippage": reference_exit, "exit_price": exit_price,
+            "exit_reason": exit_reason, "gross_pnl": gross_pnl, "net_pnl": net_pnl,
+            "commission_cost": entry_commission + exit_commission,
+            "net_return_on_position_pct": net_pnl / (quantity * entry_price) * 100,
+        })
+        index = exit_index + 1
+
+    filled = [item for item in records if item["fill_status"] == "filled"]
+    wins = [item for item in filled if item["net_pnl"] > 0]
+    losses = [item for item in filled if item["net_pnl"] < 0]
+    gross_wins = sum(item["net_pnl"] for item in wins)
+    gross_losses = -sum(item["net_pnl"] for item in losses)
+    first_index = first_evaluation_index
+    if first_index is None:
+        buy_hold_return = None
+    else:
+        buy_price = float(rows[first_index]["open"]) * (1 + slippage)
+        sell_price = float(rows[-1]["close"]) * (1 - slippage)
+        buy_hold_return = ((sell_price * (1 - commission)) / (buy_price * (1 + commission)) - 1) * 100
+    summary = {
+        "status": "available" if filled else "unavailable",
+        "reason": None if filled else "no_filled_out_of_sample_trades",
+        "method": "rolling_walk_forward_non_overlapping_long_only",
+        "window": window,
+        "horizon": name,
+        "evaluated_signal_count": len(records),
+        "trade_count": len(filled),
+        "unfilled_count": len(records) - len(filled),
+        "win_rate": len(wins) / len(filled) if filled else None,
+        "net_return_pct": (equity / starting_cash - 1) * 100 if filled else None,
+        "max_drawdown_pct": _max_drawdown(equity_curve) * 100 if filled else None,
+        "profit_factor": gross_wins / gross_losses if gross_losses else None,
+        "profit_factor_reason": "no_losing_trades" if wins and not losses else None,
+        "average_profit_loss_ratio": (
+            (gross_wins / len(wins)) / (gross_losses / len(losses)) if wins and losses else None
+        ),
+        "baselines": {"buy_and_hold_net_return_pct": buy_hold_return, "cash_return_pct": 0.0},
+        "leakage_check_passed": all(item["training_end"] < item["signal_date"] for item in records),
+        "news_conditioning": "not_backtested_point_in_time_news_unavailable",
+        "assumptions": dict(assumptions),
+    }
+    return summary, records
+
+
+def build_us_trade_backtest(
+    market_data: Mapping[str, Any],
+    *,
+    assumptions: Optional[Mapping[str, float]] = None,
+) -> Dict[str, Any]:
+    """Run fixed, out-of-sample strategy tests without historical news leakage."""
+    configured = dict(BACKTEST_ASSUMPTIONS)
+    if assumptions:
+        configured.update({key: float(value) for key, value in assumptions.items() if key in configured})
+    invalid = (
+        configured["starting_cash"] <= 0
+        or not 0 < configured["risk_budget_pct"] <= 1
+        or not 0 < configured["max_position_pct"] <= 1
+        or configured["commission_bps_per_side"] < 0
+        or configured["slippage_bps_per_side"] < 0
+        or not 0 < configured["max_volume_participation"] <= 1
+    )
+    base = {
+        "schema_version": 1,
+        "model_version": MODEL_VERSION,
+        "code": market_data.get("code"),
+        "status": "unavailable",
+        "price_basis": market_data.get("price_basis"),
+        "execution_enabled": False,
+    }
+    if invalid:
+        return {**base, "reason": "invalid_backtest_assumptions", "horizons": {}, "rows": []}
+    series = ((market_data or {}).get("series") or {}).get("1d") or {}
+    rows, warnings = _prepare_daily_rows(
+        series.get("rows") or (),
+        price_adjustment=str(series.get("price_adjustment") or "unknown"),
+        volume_adjustment=str(series.get("volume_adjustment") or "unknown"),
+    )
+    if market_data.get("price_basis") != "provider_prices_split_adjusted_volume_split_adjusted":
+        return {**base, "reason": "market_adjustment_basis_unreliable", "horizons": {}, "rows": [], "warnings": warnings}
+    if not rows or market_data.get("daily_indicators_date") != rows[-1]["session_date"]:
+        return {**base, "reason": "daily_data_missing_stale_or_not_cut_off", "horizons": {}, "rows": [], "warnings": warnings}
+    atr = _causal_atr14(rows)
+    sample_rows = _samples(rows, atr)
+    snapshots = _indicator_snapshots(rows)
+    summaries: Dict[str, Any] = {}
+    output_rows: List[Dict[str, Any]] = []
+    for name, profile in HORIZONS.items():
+        summary, records = _strategy_window(rows, atr, sample_rows, snapshots, name, profile, configured)
+        summaries[name] = summary
+        output_rows.extend(records)
+    available = any(item["status"] == "available" for item in summaries.values())
+    return {
+        **base,
+        "status": "available" if available else "unavailable",
+        "reason": None if available else "no_horizon_has_filled_out_of_sample_trades",
+        "horizons": summaries,
+        "rows": output_rows,
+        "warnings": warnings,
+        "limitations": [
+            "historical_point_in_time_news_is_unavailable_and_not_used",
+            "daily_ohlcv_cannot_reconstruct_intraday_execution_sequence",
+            "same_bar_stop_and_target_is_scored_as_stop_conservatively",
+            "results_are_research_outputs_not_execution_evidence",
+        ],
     }

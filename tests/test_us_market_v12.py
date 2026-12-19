@@ -40,6 +40,9 @@ def _frames():
                                        "2026-12-07 09:40", "2026-12-07 09:45", "2026-12-07 09:50",
                                        "2026-12-07 09:55", "2026-12-07 10:00"]).tz_localize("America/New_York")
     ticks = pd.DataFrame({"Open": 101, "High": 103, "Low": 99, "Close": 101, "Volume": 30}, index=intraday_stamps)
+    for frame in (daily, ticks):
+        frame.attrs["price_adjustment"] = "split_adjusted"
+        frame.attrs["volume_adjustment"] = "split_adjusted"
     return {"1d": daily, "5m": ticks}
 
 
@@ -123,14 +126,23 @@ def test_yahoo_adapter_matches_provider_snapshot_and_history_arguments():
     assert YfinanceFetcher._us_timed_quote("NVDA", {**payload, "preMarketTime": None}) is None
     assert YfinanceFetcher._us_timed_quote("NVDA", {**payload, "currency": "CAD"}) is None
     calls = []
+    returned = []
+    def history(**kwargs):
+        calls.append(("NVDA", kwargs))
+        frame = pd.DataFrame()
+        returned.append(frame)
+        return frame
     with patch.dict(sys.modules, yfinance=SimpleNamespace(Ticker=lambda symbol: SimpleNamespace(
-        history=lambda **kwargs: calls.append((symbol, kwargs)),
+        history=history,
     ))):
         fetcher = YfinanceFetcher()
         fetcher.get_us_market_history("NVDA", "1d", stamp.date())
         fetcher.get_us_market_history("NVDA", "60m", stamp.date())
     assert calls[0][1]["end"] == "2026-12-08" and calls[0][1]["auto_adjust"] is False
     assert calls[1][1]["interval"] == "60m" and calls[1][1]["prepost"] is True
+    assert all(frame.attrs == {
+        "price_adjustment": "split_adjusted", "volume_adjustment": "split_adjusted",
+    } for frame in returned)
 
 
 def test_us_relevance_treats_secondary_company_mentions_as_background():

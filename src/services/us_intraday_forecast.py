@@ -21,7 +21,7 @@ WINDOWS = (60, 120, 252)
 QUANTILES = (0.10, 0.25, 0.50, 0.75, 0.90)
 QUANTILE_KEYS = {0.10: "p10", 0.25: "p25", 0.50: "p50", 0.75: "p75", 0.90: "p90"}
 MIN_BACKTEST_OBSERVATIONS = 20
-MODEL_VERSION = "us_intraday_empirical_atr_v1"
+MODEL_VERSION = "us_intraday_empirical_atr_v1_3_1"
 
 
 def _finite(value: Any) -> Optional[float]:
@@ -63,10 +63,17 @@ def _rmse(values: Sequence[float]) -> Optional[float]:
     return math.sqrt(sum(value * value for value in values) / len(values)) if values else None
 
 
-def _prepare_daily_rows(rows: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Return split-adjusted, unique, ordered daily bars and audit warnings.
+def _prepare_daily_rows(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    price_adjustment: str = "unknown",
+    volume_adjustment: str = "unknown",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Return unique, ordered daily bars on a declared split basis.
 
-    Only explicit provider split events are used. ``Adj Close`` is deliberately
+    Provider-declared split-adjusted OHLCV is preserved as-is. Explicit split
+    events are applied only when both price and volume are declared unadjusted.
+    An unknown or mixed basis is never guessed. ``Adj Close`` is deliberately
     ignored because Yahoo includes dividend adjustments in that series.
     """
     prepared: Dict[str, Dict[str, Any]] = {}
@@ -106,7 +113,13 @@ def _prepare_daily_rows(rows: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[st
             "raw_close": values["close"],
         }
     ordered = [prepared[key] for key in sorted(prepared)]
-    if ordered:
+    adjustment_basis = (
+        price_adjustment
+        if price_adjustment == volume_adjustment and price_adjustment in {"split_adjusted", "unadjusted"}
+        else "unknown"
+    )
+    has_split_events = any(row["split_ratio"] > 0 and row["split_ratio"] != 1 for row in ordered)
+    if ordered and adjustment_basis == "unadjusted":
         cumulative_split = 1.0
         for row in reversed(ordered):
             factor = 1.0 / cumulative_split
@@ -116,10 +129,21 @@ def _prepare_daily_rows(rows: Iterable[Mapping[str, Any]]) -> Tuple[List[Dict[st
             row["adjustment_factor"] = factor
             if row["split_ratio"] > 0:
                 cumulative_split *= row["split_ratio"]
-        if cumulative_split == 1.0:
+        if not has_split_events:
             warnings.append("provider_split_events_unavailable_or_none")
         else:
             warnings.append("split_adjustment_applied")
+    elif ordered and adjustment_basis == "split_adjusted":
+        for row in ordered:
+            row["adjustment_factor"] = 1.0
+        warnings.append(
+            "provider_split_adjusted_ohlcv_preserved"
+            if has_split_events else "provider_split_adjusted_ohlcv"
+        )
+    elif ordered:
+        for row in ordered:
+            row["adjustment_factor"] = 1.0
+        warnings.append("provider_ohlcv_adjustment_basis_unknown")
     return ordered, list(dict.fromkeys(warnings))
 
 
@@ -345,7 +369,11 @@ def build_us_intraday_forecast(
     generated_at = generated_at or datetime.now(timezone.utc).isoformat()
     forecast_date = forecast_date or market_data.get("forecast_date")
     series = ((market_data or {}).get("series") or {}).get("1d") or {}
-    rows, warnings = _prepare_daily_rows(series.get("rows") or ())
+    rows, warnings = _prepare_daily_rows(
+        series.get("rows") or (),
+        price_adjustment=str(series.get("price_adjustment") or "unknown"),
+        volume_adjustment=str(series.get("volume_adjustment") or "unknown"),
+    )
     base = {
         "schema_version": 1,
         "model_version": MODEL_VERSION,
@@ -356,7 +384,7 @@ def build_us_intraday_forecast(
         "source": market_data.get("source"),
         "currency": "USD",
         "timezone": market_data.get("timezone") or "America/New_York",
-        "price_basis": "split_adjusted_ohlcv_from_provider_split_events",
+        "price_basis": market_data.get("price_basis") or "provider_ohlcv_adjustment_basis_unknown",
         "quote_quality": {
             key: (market_data.get("quote") or {}).get(key)
             for key in ("status", "provider", "reported_delay_minutes", "observed_age_seconds", "provider_timestamp")
@@ -370,9 +398,17 @@ def build_us_intraday_forecast(
     }
     if not forecast_date:
         return {**base, "status": "unavailable", "reason": "forecast_session_unverified", "forecasts": {}, "backtests": {}}
+    if "provider_ohlcv_adjustment_basis_unknown" in warnings:
+        return {
+            **base,
+            "status": "unavailable",
+            "reason": "provider_ohlcv_adjustment_basis_unknown",
+            "forecasts": {},
+            "backtests": {},
+        }
     if not rows or market_data.get("daily_indicators_date") != rows[-1]["session_date"]:
         return {**base, "status": "unavailable", "reason": "daily_data_missing_stale_or_not_cut_off", "forecasts": {}, "backtests": {}}
-    if "provider_split_events_unavailable_or_none" in warnings and any(
+    if any(
         abs(math.log(rows[index]["close"] / rows[index - 1]["close"])) > math.log(1.8)
         for index in range(1, len(rows))
     ):

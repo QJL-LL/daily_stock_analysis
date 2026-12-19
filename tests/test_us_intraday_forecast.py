@@ -11,6 +11,7 @@ from src.analyzer import AnalysisResult, GeminiAnalyzer
 from src.core.pipeline import StockAnalysisPipeline
 from src.services.us_intraday_forecast import (
     WINDOWS,
+    _prepare_daily_rows,
     build_us_intraday_forecast,
     forecast_report_lines,
     save_forecast_sidecars,
@@ -20,7 +21,7 @@ from src.services.us_intraday_forecast import (
 XNYS = exchange_calendars.get_calendar("XNYS")
 
 
-def _market_data(*, count=520, split=False, code="NVDA"):
+def _market_data(*, count=520, split=False, split_ratio=2.0, adjustment="split_adjusted", code="NVDA"):
     sessions = XNYS.sessions_in_range("2024-01-02", "2026-12-11")[-count:]
     rows = []
     for index, stamp in enumerate(sessions):
@@ -28,14 +29,14 @@ def _market_data(*, count=520, split=False, code="NVDA"):
         adjusted_open = adjusted_close - math.sin(index / 5) * 0.7
         adjusted_high = max(adjusted_open, adjusted_close) + 1.2 + (index % 5) * 0.08
         adjusted_low = min(adjusted_open, adjusted_close) - 1.0 - (index % 7) * 0.06
-        raw_multiplier = 2.0 if split and index < len(sessions) // 2 else 1.0
+        raw_multiplier = split_ratio if split and index < len(sessions) // 2 else 1.0
         rows.append({
             "session_date": stamp.date().isoformat(),
             "open": adjusted_open * raw_multiplier,
             "high": adjusted_high * raw_multiplier,
             "low": adjusted_low * raw_multiplier,
             "close": adjusted_close * raw_multiplier,
-            "split_ratio": 2.0 if split and index == len(sessions) // 2 else 0.0,
+            "split_ratio": split_ratio if split and index == len(sessions) // 2 else 0.0,
             "volume": 1_000_000 / raw_multiplier,
         })
     last = rows[-1]["session_date"]
@@ -46,8 +47,13 @@ def _market_data(*, count=520, split=False, code="NVDA"):
         "as_of": "2026-12-14T08:15:00-05:00",
         "forecast_date": "2026-12-14",
         "daily_indicators_date": last,
+        "price_basis": f"provider_prices_{adjustment}_volume_{adjustment}",
         "indicators": {"volatility20_annualized": 0.31},
-        "series": {"1d": {"rows": rows}},
+        "series": {"1d": {
+            "price_adjustment": adjustment,
+            "volume_adjustment": adjustment,
+            "rows": rows,
+        }},
     }
 
 
@@ -84,11 +90,60 @@ def test_fixed_windows_quantiles_intervals_and_probability_bounds_are_determinis
 
 def test_split_adjustment_produces_same_forecast_as_already_adjusted_history():
     adjusted = build_us_intraday_forecast(_market_data(split=False), generated_at="fixed")
-    split = build_us_intraday_forecast(_market_data(split=True), generated_at="fixed")
+    split = build_us_intraday_forecast(
+        _market_data(split=True, adjustment="unadjusted"), generated_at="fixed",
+    )
     assert split["previous_close"] == pytest.approx(adjusted["previous_close"])
     assert split["atr14"] == pytest.approx(adjusted["atr14"])
     assert split["forecasts"] == adjusted["forecasts"]
     assert "split_adjustment_applied" in split["warnings"]
+
+
+def test_nvda_real_10_for_1_event_does_not_readjust_yahoo_split_adjusted_ohlcv():
+    rows = [
+        {"session_date": "2024-06-07", "open": 119.769996643066, "high": 121.692001342773,
+         "low": 118.022003173828, "close": 120.888000488281, "volume": 412_386_000,
+         "split_ratio": 0.0},
+        {"session_date": "2024-06-10", "open": 120.370002746582, "high": 123.099998474121,
+         "low": 117.01000213623, "close": 121.790000915527, "volume": 313_434_100,
+         "split_ratio": 10.0},
+    ]
+    prepared, warnings = _prepare_daily_rows(
+        rows, price_adjustment="split_adjusted", volume_adjustment="split_adjusted",
+    )
+    assert [row["close"] for row in prepared] == pytest.approx([120.888000488281, 121.790000915527])
+    assert [row["volume"] for row in prepared] == pytest.approx([412_386_000, 313_434_100])
+    assert all(row["adjustment_factor"] == 1 for row in prepared)
+    assert "provider_split_adjusted_ohlcv_preserved" in warnings
+    assert "split_adjustment_applied" not in warnings
+
+
+def test_unadjusted_reverse_split_is_normalized_once():
+    adjusted = build_us_intraday_forecast(_market_data(), generated_at="fixed")
+    reverse_split = build_us_intraday_forecast(
+        _market_data(split=True, split_ratio=0.1, adjustment="unadjusted"), generated_at="fixed",
+    )
+    assert reverse_split["status"] == "available"
+    assert reverse_split["previous_close"] == pytest.approx(adjusted["previous_close"])
+    assert reverse_split["atr14"] == pytest.approx(adjusted["atr14"])
+    assert reverse_split["forecasts"] == adjusted["forecasts"]
+    assert "split_adjustment_applied" in reverse_split["warnings"]
+
+
+def test_unknown_or_mixed_ohlcv_adjustment_basis_fails_closed():
+    unknown = build_us_intraday_forecast(
+        _market_data(split=True, adjustment="unknown"), generated_at="fixed",
+    )
+    assert unknown["status"] == "unavailable"
+    assert unknown["reason"] == "provider_ohlcv_adjustment_basis_unknown"
+    assert "provider_ohlcv_adjustment_basis_unknown" in unknown["warnings"]
+
+    mixed = _market_data()
+    mixed["series"]["1d"]["price_adjustment"] = "split_adjusted"
+    mixed["series"]["1d"]["volume_adjustment"] = "unadjusted"
+    assert build_us_intraday_forecast(mixed, generated_at="fixed")["reason"] == (
+        "provider_ohlcv_adjustment_basis_unknown"
+    )
 
 
 def test_dividend_adjusted_close_is_not_misused_as_a_split_factor():

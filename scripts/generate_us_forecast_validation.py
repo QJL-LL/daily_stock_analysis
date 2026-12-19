@@ -59,6 +59,8 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
             raise_errors=True,
         )
         if not frame.empty:
+            frame.attrs["price_adjustment"] = "split_adjusted"
+            frame.attrs["volume_adjustment"] = "split_adjusted"
             return frame, "yahoo_finance"
     except Exception:
         pass
@@ -93,6 +95,8 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
                              for stamp in stamps],
         }, index=stamps)
         if not frame.empty:
+            frame.attrs["price_adjustment"] = "split_adjusted"
+            frame.attrs["volume_adjustment"] = "split_adjusted"
             return frame, "yahoo_finance_chart"
     except Exception:
         pass
@@ -108,6 +112,11 @@ def _download(symbol: str, end: date) -> tuple[pd.DataFrame, str]:
         raise RuntimeError("No daily history from Yahoo or Stooq")
     frame["Adj Close"] = frame["Close"]
     frame["Stock Splits"] = 0.0
+    # Stooq does not expose a machine-readable adjustment contract here.
+    # Keep the raw artifact, but make the forecast fail closed instead of
+    # guessing whether historical prices and volume share one split basis.
+    frame.attrs["price_adjustment"] = "unknown"
+    frame.attrs["volume_adjustment"] = "unknown"
     return frame, "stooq"
 
 

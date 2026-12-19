@@ -592,7 +592,12 @@ class YfinanceFetcher(BaseFetcher):
         return is_us_stock_code(stock_code)
 
     def get_us_market_history(self, code: str, interval: str, end: Optional[date]) -> pd.DataFrame:
-        """Request provider-native OHLCV without applying dividend adjustment."""
+        """Request Yahoo OHLCV and declare its split-adjustment basis.
+
+        Yahoo's chart data already normalizes historical OHLC and volume for
+        splits even when ``auto_adjust=False``.  That flag only keeps the
+        separate dividend-bearing ``Adj Close`` column available.
+        """
         import yfinance as yf
 
         options = {
@@ -610,7 +615,10 @@ class YfinanceFetcher(BaseFetcher):
             options["period"] = "5d"
         else:
             raise ValueError("Unsupported US history interval")
-        return yf.Ticker(self._convert_stock_code(code)).history(**options)
+        frame = yf.Ticker(self._convert_stock_code(code)).history(**options)
+        frame.attrs["price_adjustment"] = "split_adjusted"
+        frame.attrs["volume_adjustment"] = "split_adjusted"
+        return frame
 
     @staticmethod
     def _us_timed_quote(code: str, info: Dict[str, Any]) -> Optional[UnifiedRealtimeQuote]:

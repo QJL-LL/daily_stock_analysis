@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 INTERVALS = {"1d": None, "5m": 5, "15m": 15, "60m": 60}
 OHLCV = ("open", "high", "low", "close", "volume")
 NY = "America/New_York"
+ADJUSTMENT_BASES = {"split_adjusted", "unadjusted", "unknown"}
+
+
+def _adjustment_basis(frame, key):
+    value = str(getattr(frame, "attrs", {}).get(key) or "unknown").strip().lower()
+    return value if value in ADJUSTMENT_BASES else "unknown"
 
 
 def _bounds(calendar, day):
@@ -131,6 +137,7 @@ def collect_us_market_data(code, phase, fetch, calendar, reference=None):
     series = {}
     for interval in INTERVALS:
         rows, reason = [], None
+        price_adjustment = volume_adjustment = "unknown"
         if now is None or (interval == "1d" and end is None):
             reason = "missing_analysis_time_or_daily_cutoff"
         elif interval != "1d" and calendar is None:
@@ -143,10 +150,18 @@ def collect_us_market_data(code, phase, fetch, calendar, reference=None):
                 logger.warning("US market history %s %s failed: %s", code, interval, type(exc).__name__)
                 reason = type(exc).__name__
             else:
+                price_adjustment = _adjustment_basis(frame, "price_adjustment")
+                volume_adjustment = _adjustment_basis(frame, "volume_adjustment")
                 rows = _normalize(frame, interval, now, end, calendar, set(sessions) if sessions is not None else None)
                 if not rows:
                     reason = "no_valid_complete_bars"
-        series[interval] = {"status": "available" if rows else "unavailable", "reason": reason, "rows": rows}
+        series[interval] = {
+            "status": "available" if rows else "unavailable",
+            "reason": reason,
+            "price_adjustment": price_adjustment,
+            "volume_adjustment": volume_adjustment,
+            "rows": rows,
+        }
     daily = series["1d"]
     stats, daily["rows"] = calculate_daily(
         daily["rows"], [day.isoformat() for day in sessions] if sessions is not None else None, reference,
@@ -167,7 +182,9 @@ def collect_us_market_data(code, phase, fetch, calendar, reference=None):
     vw = _vwap(series["5m"]["rows"], calendar, now, now.astimezone(ZoneInfo(NY)).date()) if now is not None else None
     return {
         "code": code, "currency": "USD", "source": "yahoo_finance", "timezone": NY,
-        "price_basis": "provider_ohlc_auto_adjust_false",
+        "price_basis": (
+            f"provider_prices_{daily['price_adjustment']}_volume_{daily['volume_adjustment']}"
+        ),
         "requested_windows": {"1d": "730 calendar days ending at the last completed session",
                               "5m": "5d", "15m": "5d", "60m": "5d"},
         "as_of": now.isoformat() if now else None,

@@ -1,4 +1,4 @@
-"""Generate real-data V1.3 forecast and V1.4 trade validation artifacts.
+"""Generate real-data V1.3 forecast and V1.4.1 trade validation artifacts.
 
 This utility is intentionally read-only with respect to market providers.  It
 uses the existing free Yahoo/yfinance dependency and writes only local report
@@ -132,7 +132,7 @@ def main() -> int:
     parser.add_argument("--end", type=date.fromisoformat, help="Last completed XNYS session (YYYY-MM-DD)")
     parser.add_argument("--target-price", type=float, action="append", help="Custom touch target; repeatable")
     parser.add_argument("--input-raw", type=Path, help="Reuse a prior combined .raw_ohlcv.csv without downloading")
-    parser.add_argument("--output", type=Path, default=ROOT / "reports" / "v1_4_trade_validation.md")
+    parser.add_argument("--output", type=Path, default=ROOT / "reports" / "v1_4_1_trade_validation.md")
     args = parser.parse_args()
 
     calendar = exchange_calendars.get_calendar("XNYS")
@@ -214,7 +214,7 @@ def main() -> int:
             failures.append(f"{symbol}: {type(exc).__name__}: {detail}")
 
     lines = [
-        "# V1.4 real historical trade-assistance validation",
+        "# V1.4.1 real historical trade-assistance validation",
         "",
         f"- Generated at (UTC): {generated_at}",
         f"- Last completed XNYS session: {end.isoformat()}",

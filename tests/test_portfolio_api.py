@@ -532,7 +532,14 @@ class PortfolioApiTestCase(unittest.TestCase):
         ), patch("api.v1.endpoints.portfolio.get_task_queue", return_value=queue):
             resp = self.client.post(
                 "/api/v1/portfolio/positions/600519/analysis",
-                json={"account_id": account_id, "analysis_phase": "intraday", "force": True},
+                json={
+                    "account_id": account_id,
+                    "analysis_phase": "intraday",
+                    "force": True,
+                    "available_cash": 20_000,
+                    "risk_budget_amount": 500,
+                    "risk_budget_pct": 0.02,
+                },
             )
 
         self.assertEqual(resp.status_code, 202, resp.text)
@@ -550,6 +557,17 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertEqual(kwargs["portfolio_context"]["account_id"], account_id)
         self.assertEqual(kwargs["portfolio_context"]["quantity"], 10.0)
         self.assertEqual(kwargs["portfolio_context"]["cost_method"], "fifo")
+        self.assertEqual(kwargs["portfolio_context"]["available_cash"], 20_000)
+        self.assertEqual(kwargs["portfolio_context"]["risk_budget_amount"], 500)
+        self.assertEqual(kwargs["portfolio_context"]["risk_budget_pct"], 0.02)
+
+    def test_position_analysis_rejects_invalid_risk_inputs(self) -> None:
+        account_id = self._create_position(quantity=10)
+        resp = self.client.post(
+            "/api/v1/portfolio/positions/600519/analysis",
+            json={"account_id": account_id, "available_cash": -1, "risk_budget_pct": 2},
+        )
+        self.assertEqual(resp.status_code, 422, resp.text)
 
     def test_position_analysis_matches_exchange_suffix_position_symbol(self) -> None:
         account_id = self._create_position(symbol="600519.SH", quantity=10)

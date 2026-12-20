@@ -54,6 +54,11 @@ def test_trade_plans_are_deterministic_ordered_and_distinguish_horizons():
         assert item["position_sizing"]["estimated_stop_risk"] <= 250
         assert item["position_sizing"]["estimated_capital_required"] <= 10_000
         assert item["holding_context"]["quantity"] == 10
+        assert item["order_type"] == "buy_limit"
+        assert item["entry_limit_price"] == item["entry_zone"][1]
+        assert item["target_probability_interpretation"] == "historical_price_touch_probability_not_profit_probability"
+        assert len(item["target_touch_probabilities"]) == 2
+        assert all(probability["status"] == "available" for probability in item["target_touch_probabilities"])
     assert first["execution_enabled"] is False
 
 
@@ -134,12 +139,60 @@ def test_trade_backtest_is_walk_forward_and_reports_costs_fills_and_baselines():
     assert short["leakage_check_passed"] is True
     assert 0 <= short["win_rate"] <= 1
     assert short["max_drawdown_pct"] >= 0
+    assert short["holding_period_max_drawdown_pct"] >= 0
+    assert short["daily_equity_curve"]
+    assert short["sharpe_ratio_annualized"] is not None
+    assert short["sample_assessment"]["strategy_reliability"] == "not_established"
+    assert short["trade_result_uncertainty"]["win_rate_confidence_interval_95"][0] <= short["win_rate"]
+    assert short["trade_result_uncertainty"]["win_rate_confidence_interval_95"][1] >= short["win_rate"]
     assert short["baselines"]["cash_return_pct"] == 0
     assert short["baselines"]["buy_and_hold_net_return_pct"] is not None
     assert all(row["training_end"] < row["signal_date"] for row in result["rows"])
     assert any(row["exit_reason"] == "gap_above_entry_zone" for row in result["rows"])
     filled = [row for row in result["rows"] if row["fill_status"] == "filled"]
     assert all(row["commission_cost"] > 0 for row in filled)
+    assert all(row["entry_price"] <= row["entry_limit_price"] for row in filled)
+    assert all(row["liquidity_reference_end_date"] < row["entry_date"] for row in filled)
+    assert all(row["liquidity_reference_source"] == "median_completed_daily_volume_before_order_date" for row in filled)
+
+
+def test_position_size_never_uses_order_day_complete_volume():
+    market, _, _ = _inputs()
+    baseline = build_us_trade_backtest(market)
+    first = next(row for row in baseline["rows"] if row["fill_status"] == "filled")
+    changed = deepcopy(market)
+    order_day = next(
+        row for row in changed["series"]["1d"]["rows"]
+        if row["session_date"] == first["entry_date"]
+    )
+    order_day["volume"] *= 10_000
+    rerun = build_us_trade_backtest(changed)
+    observation = next(
+        row for row in rerun["rows"]
+        if row.get("entry_date") == first["entry_date"] and row["horizon"] == first["horizon"]
+    )
+    assert observation["quantity"] == first["quantity"]
+    assert observation["liquidity_reference_volume"] == first["liquidity_reference_volume"]
+
+
+def test_buy_limit_slippage_is_capped_at_entry_high():
+    market, _, _ = _inputs()
+    result = build_us_trade_backtest(market, assumptions={"slippage_bps_per_side": 500})
+    filled = [row for row in result["rows"] if row["fill_status"] == "filled"]
+    assert filled
+    assert any(row["entry_price"] == pytest.approx(row["entry_limit_price"]) for row in filled)
+    assert all(row["entry_price"] <= row["entry_limit_price"] for row in filled)
+
+
+def test_daily_mark_to_market_captures_open_position_drawdown_and_sample_warning():
+    market, _, _ = _inputs()
+    result = build_us_trade_backtest(market)
+    short = result["horizons"]["short"]
+    assert len(short["daily_equity_curve"]) > short["trade_count"]
+    assert short["max_drawdown_pct"] >= short["closed_trade_only_max_drawdown_pct"]
+    assert short["sample_assessment"]["status"] == "insufficient"
+    assert short["sample_assessment"]["minimum_for_basic_inference"] == 30
+    assert short["sample_assessment"]["minimum_for_reliability_review"] == 100
 
 
 def test_transaction_costs_reduce_strategy_result_without_changing_historical_inputs():

@@ -21,12 +21,16 @@ from src.services.us_intraday_forecast import (
     _distribution,
     _prepare_daily_rows,
     _samples,
+    _touch_probability,
+    _wilson,
     _write_atomic,
 )
 from src.services.us_quant import _indicators
 
 
-MODEL_VERSION = "us_trade_assistant_v1_4"
+MODEL_VERSION = "us_trade_assistant_v1_4_1"
+MINIMUM_TRADES_FOR_BASIC_INFERENCE = 30
+MINIMUM_TRADES_FOR_RELIABILITY_REVIEW = 100
 HORIZONS = {
     "short": {"window": 60, "minimum_reward_risk": 1.5, "max_holding_sessions": 3},
     "swing": {"window": 120, "minimum_reward_risk": 2.0, "max_holding_sessions": 20},
@@ -227,6 +231,7 @@ def _horizon_plan(
     technical: Mapping[str, Any],
     news: Mapping[str, Any],
     portfolio: Mapping[str, Any],
+    probability_samples: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Any]:
     window = int(profile["window"])
     distribution = (forecast.get("forecasts") or {}).get(str(window)) or {}
@@ -258,6 +263,19 @@ def _horizon_plan(
     else:
         signal, actionability = "watch", "conditional"
     position = _position_plan(portfolio, midpoint, stop)
+    target_probabilities = []
+    for label, target in (("target_low", target_low), ("target_high", target_high)):
+        if probability_samples:
+            probability = _touch_probability(probability_samples, baseline, atr, target)
+            probability.update({"target_label": label, "status": "available"})
+        else:
+            probability = {
+                "target_label": label,
+                "target_price": target,
+                "status": "unavailable",
+                "reason": "matching_historical_probability_samples_unavailable",
+            }
+        target_probabilities.append(probability)
     holding_quantity = portfolio.get("quantity")
     cost_basis = portfolio.get("cost_basis")
     return {
@@ -270,10 +288,14 @@ def _horizon_plan(
         "technical_score": technical_score,
         "minimum_reward_risk": minimum_rr,
         "entry_zone": [entry_low, entry_high],
-        "entry_rule": "limit_or_better_only_after_price_enters_zone; no_market_chasing",
+        "order_type": "buy_limit",
+        "entry_rule": "buy_limit_at_entry_high_or_better_after_price_enters_zone; no_market_chasing",
+        "entry_limit_price": entry_high,
         "stop_reference": stop,
         "take_profit_zone": [target_low, target_high],
         "reward_risk_ratio": reward_risk,
+        "target_touch_probabilities": target_probabilities,
+        "target_probability_interpretation": "historical_price_touch_probability_not_profit_probability",
         "position_sizing": position,
         "holding_context": {
             "quantity": holding_quantity,
@@ -294,7 +316,27 @@ def _horizon_plan(
             "levels_are_conditional_references_not_orders",
             "intraday_ohlc_cannot_prove_execution_sequence",
             "news_is_not_used_as_confirmed_directional_evidence",
+            "target_touch_probability_is_not_trade_profit_probability",
         ],
+    }
+
+
+def _probability_samples_by_window(
+    market_data: Mapping[str, Any], forecast: Mapping[str, Any],
+) -> Dict[int, Sequence[Mapping[str, Any]]]:
+    series = ((market_data or {}).get("series") or {}).get("1d") or {}
+    rows, _warnings = _prepare_daily_rows(
+        series.get("rows") or (),
+        price_adjustment=str(series.get("price_adjustment") or "unknown"),
+        volume_adjustment=str(series.get("volume_adjustment") or "unknown"),
+    )
+    if not rows or rows[-1]["session_date"] != forecast.get("previous_session_date"):
+        return {}
+    samples = _samples(rows, _causal_atr14(rows))
+    return {
+        int(profile["window"]): samples[-int(profile["window"]):]
+        for profile in HORIZONS.values()
+        if len(samples) >= int(profile["window"])
     }
 
 
@@ -332,8 +374,12 @@ def build_us_trade_analysis(
         return {**base, "reason": technical.get("reason"), "horizons": {}}
     news = _news_gate(news_evidence)
     portfolio = _portfolio_inputs(portfolio_context)
+    probability_samples = _probability_samples_by_window(market_data, forecast)
     horizons = {
-        name: _horizon_plan(name, profile, forecast, indicators, technical, news, portfolio)
+        name: _horizon_plan(
+            name, profile, forecast, indicators, technical, news, portfolio,
+            probability_samples.get(int(profile["window"]), ()),
+        )
         for name, profile in HORIZONS.items()
     }
     if not any(item.get("status") == "available" for item in horizons.values()):
@@ -346,6 +392,14 @@ def build_us_trade_analysis(
         "reference_price": forecast.get("previous_close"),
         "atr14": forecast.get("atr14"),
         "price_basis": market_data.get("price_basis"),
+        "data_quality": {
+            "daily_bar_cutoff": market_data.get("daily_indicators_date"),
+            "forecast_training_cutoff": forecast.get("previous_session_date"),
+            "market_data_as_of": forecast.get("market_data_as_of"),
+            "source": forecast.get("source") or market_data.get("source"),
+            "daily_data_status": "current_for_forecast_cutoff",
+            "quote_status": (forecast.get("quote_quality") or {}).get("status"),
+        },
         "technical": technical,
         "news_gate": news,
         "portfolio_inputs": portfolio,
@@ -380,6 +434,116 @@ def _max_drawdown(equity_curve: Sequence[float]) -> float:
         peak = max(peak, value)
         drawdown = max(drawdown, (peak - value) / peak if peak else 0.0)
     return drawdown
+
+
+def _historical_volume_reference(
+    rows: Sequence[Mapping[str, Any]], index: int, lookback: int = 20,
+) -> tuple[Optional[float], int]:
+    known = [
+        float(item["volume"])
+        for item in rows[max(0, index - lookback):index]
+        if _positive(item.get("volume")) is not None
+    ]
+    if not known:
+        return None, 0
+    known.sort()
+    middle = len(known) // 2
+    median = known[middle] if len(known) % 2 else (known[middle - 1] + known[middle]) / 2
+    return median, len(known)
+
+
+def _daily_equity_curve(
+    rows: Sequence[Mapping[str, Any]],
+    first_index: Optional[int],
+    starting_cash: float,
+    filled: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    if first_index is None:
+        return []
+    by_entry = {int(item["entry_row_index"]): item for item in filled}
+    active: Optional[Mapping[str, Any]] = None
+    realized_equity = starting_cash
+    curve: List[Dict[str, Any]] = [{
+        "session_date": rows[max(0, first_index - 1)]["session_date"],
+        "equity": starting_cash,
+        "position_open": False,
+    }]
+    for index in range(first_index, len(rows)):
+        if index in by_entry:
+            active = by_entry[index]
+        if active is None:
+            marked = realized_equity
+        elif index >= int(active["exit_row_index"]):
+            realized_equity = float(active["equity_before_entry"]) + float(active["net_pnl"])
+            marked = realized_equity
+            active = None
+        else:
+            marked = (
+                float(active["equity_before_entry"])
+                - float(active["entry_commission"])
+                + float(active["quantity"])
+                * (float(rows[index]["close"]) - float(active["entry_price"]))
+            )
+        curve.append({
+            "session_date": rows[index]["session_date"],
+            "equity": marked,
+            "position_open": active is not None,
+        })
+    return curve
+
+
+def _annualized_sharpe(equity_curve: Sequence[Mapping[str, Any]]) -> tuple[Optional[float], Optional[str]]:
+    returns = []
+    for previous, current in zip(equity_curve, equity_curve[1:]):
+        prior = float(previous["equity"])
+        if prior > 0:
+            returns.append(float(current["equity"]) / prior - 1)
+    if len(returns) < 2:
+        return None, "insufficient_daily_returns"
+    mean = sum(returns) / len(returns)
+    variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+    if variance <= 0:
+        return None, "zero_daily_return_variance"
+    return mean / math.sqrt(variance) * math.sqrt(252), None
+
+
+def _sample_assessment(trade_count: int) -> Dict[str, Any]:
+    if trade_count < MINIMUM_TRADES_FOR_BASIC_INFERENCE:
+        status = "insufficient"
+    elif trade_count < MINIMUM_TRADES_FOR_RELIABILITY_REVIEW:
+        status = "limited_not_reliable"
+    else:
+        status = "adequate_for_estimation_not_proof"
+    return {
+        "status": status,
+        "trade_count": trade_count,
+        "minimum_for_basic_inference": MINIMUM_TRADES_FOR_BASIC_INFERENCE,
+        "minimum_for_reliability_review": MINIMUM_TRADES_FOR_RELIABILITY_REVIEW,
+        "strategy_reliability": "not_established",
+        "warning": "historical_trade_sample_does_not_establish_future_strategy_reliability",
+    }
+
+
+def _trade_uncertainty(filled: Sequence[Mapping[str, Any]], wins: int) -> Dict[str, Any]:
+    count = len(filled)
+    lower, upper = _wilson(wins, count)
+    position_returns = [float(item["net_return_on_position_pct"]) for item in filled]
+    if count > 1:
+        mean = sum(position_returns) / count
+        variance = sum((value - mean) ** 2 for value in position_returns) / (count - 1)
+        margin = 1.959963984540054 * math.sqrt(variance / count)
+        mean_interval = [mean - margin, mean + margin]
+    else:
+        mean_interval = None
+    return {
+        "win_rate_confidence_interval_95": [lower, upper],
+        "mean_position_return_confidence_interval_95_pct": mean_interval,
+        "method": "wilson_win_rate_and_normal_mean_interval",
+        "limitations": [
+            "small_and_non_independent_trade_samples_can_make_intervals_unstable",
+            "historical_uncertainty_does_not_bound_future_outcomes",
+        ],
+    }
 
 
 def _strategy_window(
@@ -450,11 +614,16 @@ def _strategy_window(
             index += 1
             continue
         reference_entry = max(float(day["open"]), levels["entry_low"])
-        entry_price = reference_entry * (1 + slippage)
+        entry_limit = levels["entry_high"]
+        entry_price = min(reference_entry * (1 + slippage), entry_limit)
         risk_per_share = entry_price - levels["stop"]
         max_by_risk = math.floor(equity * assumptions["risk_budget_pct"] / risk_per_share) if risk_per_share > 0 else 0
         max_by_capital = math.floor(equity * assumptions["max_position_pct"] / entry_price)
-        max_by_volume = math.floor(float(day["volume"]) * assumptions["max_volume_participation"])
+        known_volume, volume_lookback = _historical_volume_reference(rows, index)
+        max_by_volume = (
+            math.floor(known_volume * assumptions["max_volume_participation"])
+            if known_volume is not None else 0
+        )
         quantity = max(0, min(max_by_risk, max_by_capital, max_by_volume))
         if quantity <= 0:
             records.append({**common, "fill_status": "not_filled", "exit_reason": "position_or_volume_limit"})
@@ -491,11 +660,23 @@ def _strategy_window(
         records.append({
             **common,
             "fill_status": "filled", "quantity": quantity,
+            "order_type": "buy_limit",
+            "entry_limit_price": entry_limit,
+            "entry_fill_rule": "adverse_slippage_capped_at_buy_limit",
             "entry_date": day["session_date"], "entry_price_before_slippage": reference_entry,
             "entry_price": entry_price, "exit_date": rows[exit_index]["session_date"],
             "exit_price_before_slippage": reference_exit, "exit_price": exit_price,
             "exit_reason": exit_reason, "gross_pnl": gross_pnl, "net_pnl": net_pnl,
+            "entry_commission": entry_commission,
+            "exit_commission": exit_commission,
             "commission_cost": entry_commission + exit_commission,
+            "liquidity_reference_volume": known_volume,
+            "liquidity_reference_lookback_sessions": volume_lookback,
+            "liquidity_reference_end_date": rows[index - 1]["session_date"],
+            "liquidity_reference_source": "median_completed_daily_volume_before_order_date",
+            "entry_row_index": index,
+            "exit_row_index": exit_index,
+            "equity_before_entry": equity - net_pnl,
             "net_return_on_position_pct": net_pnl / (quantity * entry_price) * 100,
         })
         index = exit_index + 1
@@ -505,6 +686,19 @@ def _strategy_window(
     losses = [item for item in filled if item["net_pnl"] < 0]
     gross_wins = sum(item["net_pnl"] for item in wins)
     gross_losses = -sum(item["net_pnl"] for item in losses)
+    daily_curve = _daily_equity_curve(rows, first_evaluation_index, starting_cash, filled)
+    daily_values = [float(item["equity"]) for item in daily_curve]
+    sharpe, sharpe_reason = _annualized_sharpe(daily_curve)
+    holding_drawdowns = []
+    for item in filled:
+        trade_curve = [float(item["equity_before_entry"])] + [
+            float(point["equity"])
+            for point in daily_curve
+            if item["entry_date"] <= point["session_date"] <= item["exit_date"]
+        ]
+        trade_drawdown = _max_drawdown(trade_curve) * 100 if trade_curve else 0.0
+        item["holding_period_max_drawdown_pct"] = trade_drawdown
+        holding_drawdowns.append(trade_drawdown)
     first_index = first_evaluation_index
     if first_index is None:
         buy_hold_return = None
@@ -527,7 +721,13 @@ def _strategy_window(
         "unfilled_count": len(records) - len(filled),
         "win_rate": len(wins) / len(filled) if filled else None,
         "net_return_pct": (equity / starting_cash - 1) * 100 if filled else None,
-        "max_drawdown_pct": _max_drawdown(equity_curve) * 100 if filled else None,
+        "max_drawdown_pct": _max_drawdown(daily_values) * 100 if daily_values else None,
+        "closed_trade_only_max_drawdown_pct": _max_drawdown(equity_curve) * 100 if filled else None,
+        "holding_period_max_drawdown_pct": max(holding_drawdowns) if holding_drawdowns else None,
+        "sharpe_ratio_annualized": sharpe,
+        "sharpe_ratio_reason": sharpe_reason,
+        "sharpe_risk_free_rate": 0.0,
+        "daily_equity_curve": daily_curve,
         "profit_factor": gross_wins / gross_losses if gross_losses else None,
         "profit_factor_reason": "no_losing_trades" if wins and not losses else None,
         "average_profit_loss_ratio": (
@@ -536,6 +736,8 @@ def _strategy_window(
         "baselines": {"buy_and_hold_net_return_pct": buy_hold_return, "cash_return_pct": 0.0},
         "leakage_check_passed": all(item["training_end"] < item["signal_date"] for item in records),
         "news_conditioning": "not_backtested_point_in_time_news_unavailable",
+        "sample_assessment": _sample_assessment(len(filled)),
+        "trade_result_uncertainty": _trade_uncertainty(filled, len(wins)),
         "assumptions": dict(assumptions),
     }
     return summary, records
@@ -598,7 +800,10 @@ def build_us_trade_backtest(
         "limitations": [
             "historical_point_in_time_news_is_unavailable_and_not_used",
             "daily_ohlcv_cannot_reconstruct_intraday_execution_sequence",
+            "position_size_uses_only_completed_historical_volume_known_before_order_date",
+            "buy_limit_fills_never_exceed_the_declared_entry_limit",
             "same_bar_stop_and_target_is_scored_as_stop_conservatively",
+            "touch_probability_is_not_profit_probability",
             "results_are_research_outputs_not_execution_evidence",
         ],
     }
@@ -677,6 +882,17 @@ def trade_report_lines(analysis: Optional[Mapping[str, Any]], language: str = "z
                 f"[{target[0]:.4f}, {target[1]:.4f}] | {item['reward_risk_ratio']:.2f} | "
                 f"{item['max_holding_sessions']} |"
             )
+            for probability in item.get("target_touch_probabilities") or ():
+                if probability.get("status") != "available":
+                    continue
+                interval = probability["confidence_interval_95"]
+                lines.append(
+                    f"- {name} {probability['target_label']} "
+                    f"{'touch probability' if english else '历史触及概率'} · "
+                    f"USD {probability['target_price']:.4f}: {probability['probability']:.1%} "
+                    f"(95% CI {interval[0]:.1%}-{interval[1]:.1%}, N={probability['sample_size']}); "
+                    f"{'not profit probability' if english else '不等同于盈利概率'}"
+                )
         lines.extend(("", f"### {'Position context and invalidation' if english else '持仓与失效条件'}", ""))
         for name, item in (analysis.get("horizons") or {}).items():
             if item.get("status") != "available":
@@ -690,27 +906,44 @@ def trade_report_lines(analysis: Optional[Mapping[str, Any]], language: str = "z
     backtest = analysis.get("strategy_backtest") or {}
     lines.extend(("", f"### {'Out-of-sample strategy backtest' if english else '样本外交易策略回测'}", ""))
     lines.extend((
-        "| Horizon | Window | Trades / unfilled | Win rate | Net return | Max drawdown | Profit factor | Avg P/L | Buy & hold | Cash |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Horizon | Window | Trades / unfilled | Win rate | Net return | MTM max drawdown | Holding max drawdown | Sharpe | Profit factor | Avg P/L | Buy & hold | Cash |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ))
     for name in ("short", "swing", "long"):
         item = (backtest.get("horizons") or {}).get(name, {})
         if item.get("status") != "available":
-            lines.append(f"| {name} | {item.get('window', 'N/A')} | {item.get('trade_count', 0)} / {item.get('unfilled_count', 0)} | N/A | N/A | N/A | N/A | N/A | N/A | 0.00% |")
+            lines.append(f"| {name} | {item.get('window', 'N/A')} | {item.get('trade_count', 0)} / {item.get('unfilled_count', 0)} | N/A | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 0.00% |")
             continue
         baseline = item.get("baselines") or {}
         values = {
             "win": item["win_rate"], "net": item["net_return_pct"], "drawdown": item["max_drawdown_pct"],
+            "holding_drawdown": item.get("holding_period_max_drawdown_pct"),
+            "sharpe": item.get("sharpe_ratio_annualized"),
             "profit": item.get("profit_factor"), "ratio": item.get("average_profit_loss_ratio"),
             "hold": baseline.get("buy_and_hold_net_return_pct"),
         }
         profit_text = f"{values['profit']:.3f}" if values["profit"] is not None else "N/A"
         ratio_text = f"{values['ratio']:.3f}" if values["ratio"] is not None else "N/A"
+        holding_drawdown_text = (
+            f"{values['holding_drawdown']:.2f}%" if values["holding_drawdown"] is not None else "N/A"
+        )
+        sharpe_text = f"{values['sharpe']:.3f}" if values["sharpe"] is not None else "N/A"
         lines.append(
             f"| {name} | {item['window']} | {item['trade_count']} / {item['unfilled_count']} | "
             f"{values['win']:.1%} | {values['net']:.2f}% | {values['drawdown']:.2f}% | "
-            f"{profit_text} | {ratio_text} | "
+            f"{holding_drawdown_text} | {sharpe_text} | {profit_text} | {ratio_text} | "
             f"{values['hold']:.2f}% | 0.00% |"
+        )
+        assessment = item.get("sample_assessment") or {}
+        interval = (item.get("trade_result_uncertainty") or {}).get("win_rate_confidence_interval_95")
+        interval_text = (
+            f"{interval[0]:.1%}-{interval[1]:.1%}" if isinstance(interval, list) and len(interval) == 2 else "N/A"
+        )
+        lines.append(
+            f"- {name} · {'sample assessment' if english else '样本评估'}: "
+            f"{assessment.get('status', 'unavailable')} / "
+            f"{'strategy reliability not established' if english else '策略可靠性未建立'}; "
+            f"{'win-rate 95% CI' if english else '胜率 95% 区间'} {interval_text}"
         )
     assumptions = backtest.get("horizons", {}).get("short", {}).get("assumptions") or {}
     if assumptions:
@@ -718,7 +951,8 @@ def trade_report_lines(analysis: Optional[Mapping[str, Any]], language: str = "z
             f"- {'Cost/fill assumptions' if english else '成本与成交假设'} · "
             f"commission {assumptions.get('commission_bps_per_side')} bps/side; "
             f"slippage {assumptions.get('slippage_bps_per_side')} bps/side; "
-            f"volume participation <= {assumptions.get('max_volume_participation', 0):.1%}"
+            f"volume participation <= {assumptions.get('max_volume_participation', 0):.1%}; "
+            f"{'volume uses completed historical sessions only; entry is a capped buy-limit fill' if english else '成交量仅使用下单前已完成历史日；入场按不超过上限的买入限价成交'}"
         )
     lines.append(
         "- Decision support only; conditional levels are not orders, guarantees, or personalized investment advice."

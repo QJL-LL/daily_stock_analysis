@@ -452,6 +452,12 @@ def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> 
     service = PortfolioService()
     try:
         context = _resolve_position_analysis_context(service, symbol=symbol, account_id=request.account_id)
+        if request.available_cash is not None:
+            context["available_cash"] = request.available_cash
+        if request.risk_budget_amount is not None:
+            context["risk_budget_amount"] = request.risk_budget_amount
+        if request.risk_budget_pct is not None:
+            context["risk_budget_pct"] = request.risk_budget_pct
     except HTTPException:
         raise
     except ValueError as exc:

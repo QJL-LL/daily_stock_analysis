@@ -143,6 +143,9 @@ export const portfolioApi = {
         account_id: payload.accountId,
         analysis_phase: payload.analysisPhase ?? 'auto',
         force: payload.force ?? false,
+        available_cash: payload.availableCash,
+        risk_budget_amount: payload.riskBudgetAmount,
+        risk_budget_pct: payload.riskBudgetPct,
       },
     );
     return toCamelCase<TaskAccepted>(response.data);

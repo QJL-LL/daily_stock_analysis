@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, 
 
 from src.config import get_config
 from src.market_phase_summary import format_public_market_status_line, format_public_phase_pack_excerpt
+from src.services.us_report_quality import score_label
 from src.report_language import (
     get_localized_stock_name,
     get_report_labels,
@@ -472,6 +473,7 @@ def render(
         "escape_md": _escape_md,
         "single_line": _single_line,
         "md_cell": _md_cell,
+        "score_label": score_label,
         "clean_sniper": _clean_sniper_value,
         "clean_position": clean_position_value,
         "checklist_lines": lambda checklist: build_checklist_markdown_lines(checklist, labels),

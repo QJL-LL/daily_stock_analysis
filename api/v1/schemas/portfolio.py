@@ -174,6 +174,15 @@ class PortfolioPositionAnalysisRequest(BaseModel):
     account_id: Optional[int] = Field(None, description="Optional account id; required when a symbol is held in multiple accounts")
     analysis_phase: Literal["auto", "premarket", "intraday", "postmarket"] = "auto"
     force: bool = Field(False, description="Force refresh analysis inputs without bypassing duplicate in-flight tasks")
+    available_cash: Optional[float] = Field(
+        None, ge=0, description="Optional available cash for deterministic whole-share sizing",
+    )
+    risk_budget_amount: Optional[float] = Field(
+        None, gt=0, description="Optional maximum currency amount at risk for this analysis",
+    )
+    risk_budget_pct: Optional[float] = Field(
+        None, gt=0, le=1, description="Optional fraction of available cash at risk (0, 1]",
+    )
 
 
 class PortfolioAccountSnapshot(BaseModel):

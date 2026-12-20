@@ -2669,6 +2669,7 @@ class DataFetcherManager:
                 market_label = "US index" if is_us_index else "US"
 
                 primary_quote = None
+                reference_quote = None
                 fallback_from = None
                 for src_name in us_candidates:
                     candidate = self._try_fetcher_quote(
@@ -2698,6 +2699,19 @@ class DataFetcherManager:
                             src_name,
                         )
                         continue
+                    if not is_us_index and src_name == "YfinanceFetcher":
+                        stamp = self._parse_realtime_timestamp(getattr(candidate, "provider_timestamp", None))
+                        fresh = stamp is not None and 0 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= 300
+                        if (
+                            getattr(candidate, "quote_session", None) == "daily_reference"
+                            or getattr(getattr(candidate, "source", None), "value", None) == "stooq"
+                            or (getattr(candidate, "quote_provider", None) == "yahoo_finance"
+                                and (getattr(candidate, "delay_minutes", None) != 0 or not fresh))
+                        ):
+                            # Preserve the display reference while looking for a fresher configured source.
+                            reference_quote = candidate
+                            fallback_from = fallback_from or self._realtime_fetcher_token(src_name)
+                            continue
                     primary_quote = candidate
                     logger.info(
                         "[realtime quote] %s %s fetched (source: %s)",
@@ -2706,6 +2720,8 @@ class DataFetcherManager:
                         src_name,
                     )
                     break
+                if primary_quote is None:
+                    primary_quote = reference_quote
                 if primary_quote is None and fallback_from is None:
                     fallback_from = self._realtime_fetcher_token(anchor_src)
             else:
